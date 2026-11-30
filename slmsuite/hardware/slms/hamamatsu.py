@@ -5,6 +5,11 @@ project information onto the appropriate screen using
 :class:`~slmsuite.hardware.slms.screenmirrored.ScreenMirrored`.
 Tested with Hamamatsu LCOS-SLM X15213.
 
+Note
+~~~~
+On Linux, see :mod:`~slmsuite.hardware.slms.hamamatsu_usb` for a driver that does not need the
+vendor DLLs.
+
 Important
 ~~~~~~~~~
 :class:`.Hamamatsu` requires dynamically linked libraries from Hamamatsu to be present in the

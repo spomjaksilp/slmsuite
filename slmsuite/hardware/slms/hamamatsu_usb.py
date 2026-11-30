@@ -8,6 +8,87 @@ reads registers, frame memory and the SD card and switches the displayed slot. I
 frame memory and to the two display-address register words, and no other write is exposed.
 :class:`HamamatsuUSB` is the :class:`.SLM` on top, which double-buffers between two frame memory
 slots.
+
+Usage
+~~~~~
+.. code-block:: python
+
+    import numpy as np
+    from slmsuite.hardware.slms.hamamatsu_usb import HamamatsuUSB
+
+    slm = HamamatsuUSB(wav_um=0.759)
+    phase = np.zeros(slm.shape)
+    slm.set_phase(phase)
+    print(slm.get_temperature())    # (head, controller) in degrees Celsius.
+    slm.close()
+
+The constructor takes the same positional arguments as :class:`.Hamamatsu`, so notebooks can
+switch with ``from slmsuite.hardware.slms.hamamatsu_usb import HamamatsuUSB as Hamamatsu``.
+By default, :meth:`~.HamamatsuUSB.set_phase` alternates between two frame memory slots and
+switches the display to the freshly written one, which avoids tearing. Pass ``slot_number`` to
+write and display one fixed slot instead. :meth:`.HamamatsuUSB.info` lists the attached
+controllers and their serial numbers.
+
+Linux setup
+~~~~~~~~~~~
+The driver needs ``libusb-1.0`` (a system package) and ``pyusb``:
+
+.. code-block:: console
+
+    pip install pyusb
+
+The SLM must be in USB (trigger) mode. Switch modes with Hamamatsu's Windows software. The
+driver refuses to open an SLM in DVI mode. Use :class:`.ScreenMirrored` for DVI.
+
+The kernel binds the controller to ``usb-storage`` or ``uas`` by default, which blocks access
+from user space. Tell ``usb-storage`` to ignore the device (quirk flag ``i``) in
+``/etc/modprobe.d/hamamatsu-slm.conf``:
+
+.. code-block:: text
+
+    options usb-storage quirks=0661:5101:i
+
+``quirks`` is a single comma-separated list, so merge this entry with any existing ones. If
+``usb-storage`` is built into the kernel, add ``usb-storage.quirks=0661:5101:i`` to the kernel
+command line instead. ``modprobe`` options are read only when the module loads. To apply the
+change, reload the module and replug the SLM USB cable:
+
+.. code-block:: console
+
+    sudo modprobe -r uas usb_storage && sudo modprobe usb_storage
+
+Alternatively, set the option on the loaded module, then replug the cable. This write replaces
+the whole list, so include any existing entries:
+
+.. code-block:: console
+
+    echo 0661:5101:i | sudo tee /sys/module/usb_storage/parameters/quirks
+
+To open the device without root, add a udev rule such as
+``/etc/udev/rules.d/99-hamamatsu-slm.rules``. Use any group, add your user to it, and log in
+again:
+
+.. code-block:: text
+
+    SUBSYSTEM=="usb", ATTR{idVendor}=="0661", ATTR{idProduct}=="5101", MODE="0660", GROUP="plugdev"
+
+.. code-block:: console
+
+    sudo udevadm control --reload && sudo udevadm trigger
+
+Safety
+~~~~~~
+The driver never writes the controller's SD card, never reboots the controller, never changes
+the mode, and never touches the fan. It writes only frame memory, which is volatile and lost at
+power-off, and the two display-address register words.
+
+Testing
+~~~~~~~
+Tests against a real controller are skipped unless enabled:
+
+.. code-block:: console
+
+    SLMSUITE_TEST_HAMAMATSU_USB=1 pytest tests/hardware/test_hamamatsu_usb.py
 """
 
 import errno
@@ -507,7 +588,9 @@ def _claim(device):
             raise RuntimeError(
                 "The kernel driver usb-storage is bound to the Hamamatsu SLM. Tell it to ignore "
                 f"the device with the module option usb-storage quirks={VENDOR_ID:04x}:"
-                f"{PRODUCT_ID:04x}:i and replug the device."
+                f"{PRODUCT_ID:04x}:i (merged with any existing quirks), reload the usb_storage "
+                "module or write the option to /sys/module/usb_storage/parameters/quirks, "
+                "then replug the device."
             )
         try:
             device.get_active_configuration()
