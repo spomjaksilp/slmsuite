@@ -49,6 +49,7 @@ slms = [
     "pyglet",
     "hidapi",
     "pyyaml",
+    "pyusb",  # Hamamatsu USB (Linux)
 ]
 cameras = [
     "pylablib",
