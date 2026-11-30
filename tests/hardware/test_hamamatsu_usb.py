@@ -212,8 +212,8 @@ def make_transport(fake_usb, fault=None, **kwargs):
 
 
 CBW_PREFIX = "55534243"
-CDB_READ = "c0020000011000000100"
-CDB_WRITE = "c1020000011200000100"
+CDB_READ_HEX = "c0020000011000000100"
+CDB_WRITE_HEX = "c1020000011200000100"
 CDB_PAD = "000000000000"
 
 
@@ -222,7 +222,7 @@ class TestBulkOnlyTransport:
 
     def test_cdb_layout(self):
         """The CDB is 10 bytes, big-endian, with the block count at bytes 7-8."""
-        assert _cdb(0xC0, 2, 0x110, 1).hex() == CDB_READ
+        assert _cdb(0xC0, 2, 0x110, 1).hex() == CDB_READ_HEX
 
     def test_cbw_layout(self, fake_usb, subtests):
         """The CBW bytes match hand-computed hex, and the tag wraps at 2**32."""
@@ -230,12 +230,12 @@ class TestBulkOnlyTransport:
 
         with subtests.test("read: tag, length 512, IN flag"):
             transport.command(_cdb(0xC0, 2, 0x110, 1), data_in=BLOCK)
-            expected = CBW_PREFIX + "feffffff" + "00020000" + "80" + "00" + "0a" + CDB_READ
+            expected = CBW_PREFIX + "feffffff" + "00020000" + "80" + "00" + "0a" + CDB_READ_HEX
             assert device.last_cbw.hex() == expected + CDB_PAD
 
         with subtests.test("write: next tag, length 512, OUT flag"):
             transport.command(_cdb(0xC1, 2, 0x112, 1), data_out=bytes(BLOCK))
-            expected = CBW_PREFIX + "ffffffff" + "00020000" + "00" + "00" + "0a" + CDB_WRITE
+            expected = CBW_PREFIX + "ffffffff" + "00020000" + "00" + "00" + "0a" + CDB_WRITE_HEX
             assert device.last_cbw.hex() == expected + CDB_PAD
 
         with subtests.test("the tag wraps to zero"):
@@ -1000,6 +1000,58 @@ class TestHamamatsuUSB:
 
         assert fake_usb.released == [("dispose",)]
 
+    @pytest.mark.parametrize("call", ["is_kernel_driver_active", "set_configuration"])
+    def test_other_usb_errors_become_runtime_errors(self, open_slm, fake_usb, call):
+        """A non-EACCES USBError from the open sequence is wrapped, chained and released."""
+        error = FakeUSBError("I/O error")
+        device = FakeUnit()
+        device.configured = False
+
+        def failing(*args):
+            raise error
+
+        setattr(device, call, failing)
+
+        with pytest.raises(
+            RuntimeError, match="Failed to open the Hamamatsu SLM: I/O error"
+        ) as info:
+            open_slm(device=device)
+
+        assert (info.value.__cause__, fake_usb.released) == (error, [("dispose",)])
+
+    @pytest.mark.parametrize(
+        ("failure", "pattern"), [("kernel_driver", "quirks="), ("busy", "in use")]
+    )
+    def test_failing_dispose_does_not_mask_the_error(self, open_slm, fake_usb, failure, pattern):
+        """A dispose that raises during cleanup leaves the original error visible."""
+        device = FakeUnit()
+
+        def busy(dev, interface):
+            raise FakeUSBError("Resource busy")
+
+        def broken(dev):
+            raise FakeUSBError("dispose failed")
+
+        device.kernel_driver = failure == "kernel_driver"
+        if failure == "busy":
+            fake_usb.util.claim_interface = busy
+        fake_usb.util.dispose_resources = broken
+
+        with pytest.raises(RuntimeError, match=pattern):
+            open_slm(device=device)
+
+    @pytest.mark.parametrize(
+        "method",
+        ["get_temperature", "get_led_status", "get_io_status", "get_display", "set_slot_number"],
+    )
+    def test_methods_after_close_raise_closed(self, open_slm, method):
+        """Calling a hardware method on a closed SLM raises a RuntimeError."""
+        (slm, _) = open_slm()
+        slm.close()
+
+        with pytest.raises(RuntimeError, match="it is closed"):
+            getattr(slm, method)()
+
     def test_positional_arguments_mirror_windows_class(self, open_slm):
         """Serial number, then wavelength, as in ``Hamamatsu``, and ``verbose`` is accepted."""
         (slm, _) = open_slm(None, 0.76, verbose=True)
@@ -1045,7 +1097,7 @@ class TestHamamatsuUSB:
             with subtests.test(requested=requested):
                 slm = HamamatsuUSB(serial_number=requested, gpu=False, settle_time_s=0)
 
-                assert (slm.serial_number, slm.name) == ("LSH0805241", "LSH0805241")
+                assert (slm.serial_number, slm.name) == ("LSH0805241", "Hamamatsu")
                 assert ddr_write_slots(units[0]) != []
                 assert ddr_write_slots(units[1]) == []
 
@@ -1053,7 +1105,7 @@ class TestHamamatsuUSB:
                 units[0].cdbs.clear()
 
     def test_name_can_be_overridden(self, attach):
-        """The name defaults to the serial number but an explicit name wins."""
+        """An explicit name wins over the default."""
         attach("LSH0805241")
 
         slm = HamamatsuUSB(gpu=False, settle_time_s=0, name="slm_759")

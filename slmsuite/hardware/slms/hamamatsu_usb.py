@@ -19,7 +19,7 @@ Usage
     slm = HamamatsuUSB(wav_um=0.759)
     phase = np.zeros(slm.shape)
     slm.set_phase(phase)
-    print(slm.get_temperature())    # (head, controller) in degrees Celsius.
+    print(slm.get_temperature())    # (head, controller) in degrees Celsius
     slm.close()
 
 The constructor takes the same positional arguments as :class:`.Hamamatsu`, so notebooks can
@@ -31,11 +31,14 @@ controllers and their serial numbers.
 
 Linux setup
 ~~~~~~~~~~~
-The driver needs ``libusb-1.0`` (a system package) and ``pyusb``:
+The driver needs ``libusb-1.0`` (a system package) and ``pyusb``. ``pyusb`` is part of the
+``slms`` extra:
 
 .. code-block:: console
 
-    pip install pyusb
+    pip install -e ".[slms]"
+
+Or install ``pyusb`` alone with ``pip install pyusb``.
 
 The SLM must be in USB (trigger) mode. Switch modes with Hamamatsu's Windows software. The
 driver refuses to open an SLM in DVI mode. Use :class:`.ScreenMirrored` for DVI.
@@ -130,8 +133,10 @@ SPACE_VERSION = 1
 SPACE_REGISTER = 2
 SPACE_DDR = 4
 SPACE_SD = 5
-WRITABLE_WORDS = (0x110, 0x112)
 REG_DISPLAY_ADDRESS = 0x44
+WORD_DISPLAY_LOW = REG_DISPLAY_ADDRESS * 4
+WORD_DISPLAY_HIGH = WORD_DISPLAY_LOW + 2
+WRITABLE_WORDS = (WORD_DISPLAY_LOW, WORD_DISPLAY_HIGH)
 WORD_GEOMETRY = 0x13C
 WORD_MODE = 0x128
 MODE_USB_BIT = 0x10
@@ -542,8 +547,8 @@ class _Controller:
         address = self._slot_address(slot) // 2
         if self.geometry() is GEOMETRY_792:
             logger.warning("Slot switching is untested on the 792x600 head.")
-        self.write_word(0x110, address & 0xFFFF)
-        self.write_word(0x112, address >> 16)
+        self.write_word(WORD_DISPLAY_LOW, address & 0xFFFF)
+        self.write_word(WORD_DISPLAY_HIGH, address >> 16)
 
     def displayed_slot(self):
         """The displayed slot, or None if register 0x44 does not point at the start of a slot."""
@@ -561,7 +566,10 @@ def _access_denied(error):
 def _find_devices():
     """List the attached controllers, as unopened pyusb devices."""
     if usb is None:
-        raise ImportError("HamamatsuUSB requires pyusb. Install it with `pip install pyusb`.")
+        raise ImportError(
+            "HamamatsuUSB requires pyusb. Install it with `pip install pyusb` or "
+            '`pip install -e ".[slms]"`.'
+        )
     try:
         return list(usb.core.find(find_all=True, idVendor=VENDOR_ID, idProduct=PRODUCT_ID))
     except usb.core.NoBackendError as error:
@@ -580,8 +588,8 @@ def _claim(device):
     Raises
     ------
     RuntimeError
-        If usb-storage is bound to the device, the user lacks permission, or the interface is
-        in use. The device is disposed of in each case.
+        If usb-storage is bound to the device, the user lacks permission, the interface is
+        in use, or another USB error occurs. The device is disposed of in each case.
     """
     try:
         if device.is_kernel_driver_active(0):
@@ -607,13 +615,19 @@ def _claim(device):
                 f"Failed to claim the Hamamatsu SLM: {error}. It may be in use by another process."
             ) from error
     except BaseException as error:
-        usb.util.dispose_resources(device)
-        if isinstance(error, usb.core.USBError) and _access_denied(error):
-            raise RuntimeError(
-                f"No permission to open the Hamamatsu SLM at /dev/bus/usb/"
-                f"{device.bus:03d}/{device.address:03d}. Install a udev rule that grants your "
-                f"user access to {VENDOR_ID:04x}:{PRODUCT_ID:04x}, then replug the device."
-            ) from error
+        try:
+            usb.util.dispose_resources(device)
+        except Exception:
+            logger.warning("Failed to release the USB device.", exc_info=True)
+        if isinstance(error, usb.core.USBError):
+            if _access_denied(error):
+                raise RuntimeError(
+                    f"No permission to open the Hamamatsu SLM at /dev/bus/usb/"
+                    f"{device.bus:03d}/{device.address:03d}. Install a udev rule that grants "
+                    f"your user access to {VENDOR_ID:04x}:{PRODUCT_ID:04x}, then replug the "
+                    "device."
+                ) from error
+            raise RuntimeError(f"Failed to open the Hamamatsu SLM: {error}") from error
         raise
     return device
 
@@ -677,7 +691,8 @@ def _open_device(serial_number=None, device=None):
         If pyusb is not installed.
     RuntimeError
         If libusb is missing, no device or no unique device is found, usb-storage is bound to
-        the device, or the interface is in use.
+        the device, the user lacks permission, the interface is in use, or another USB error
+        occurs.
     """
     devices = _find_devices()
     if device is not None:
@@ -758,7 +773,8 @@ class HamamatsuUSB(SLM):
             Required if several devices are attached, unless ``device`` is given. If a serial
             number is given, devices whose serial number cannot be read never match.
             Available as the attribute :attr:`serial_number`, which is ``None`` if the
-            controller's SD card is not ready. Also the default :attr:`name`.
+            controller's SD card is not ready. The default :attr:`name` is ``"Hamamatsu"``, as in
+            :class:`.Hamamatsu`, so file names stay the same when switching drivers.
         wav_um : float
             Wavelength of operation in microns. Defaults to 1 um.
         resolution : (int, int) OR None
@@ -767,7 +783,8 @@ class HamamatsuUSB(SLM):
         pitch_um : float OR (float, float)
             Pixel pitch in microns. Defaults to 12.5 micron square pixels.
         verbose : bool OR None
-            If true, log the opened device at info level. Use
+            If true, log the opened device at info level. Unlike :class:`.Hamamatsu`, which
+            ignores this argument with a warning, it is honored. Use
             :func:`slmsuite.configure_logging()` for other log control.
         buffer_slots : tuple of int
             At least two distinct frame memory slots that :meth:`set_phase` alternates between.
@@ -784,11 +801,13 @@ class HamamatsuUSB(SLM):
         RuntimeError
             If no device, no or several devices matching ``serial_number`` and ``device``, or a
             device in DVI mode is found, the kernel driver is bound, the user lacks permission,
-            or the device is in use. The message lists the serial numbers found.
+            or the device is in use. If several devices are attached, or not exactly one matches
+            ``serial_number``, the message lists the serial numbers found.
         ValueError
             If ``resolution`` or ``buffer_slots`` do not fit the device.
         """
         self.serial_number = None
+        self._controller = None
         self._transport = _BulkOnlyTransport(_open_device(serial_number, device))
         try:
             self._controller = _Controller(self._transport)
@@ -824,8 +843,7 @@ class HamamatsuUSB(SLM):
                     f"Invalid buffer_slots {self.buffer_slots}, expected at least two distinct "
                     f"slots in 0..{geometry.slots - 1}."
                 )
-            if self.serial_number:
-                kwargs.setdefault("name", self.serial_number)
+            kwargs.setdefault("name", "Hamamatsu")
             super().__init__(
                 resolution=(geometry.width, geometry.height),
                 bitdepth=8,
@@ -854,11 +872,18 @@ class HamamatsuUSB(SLM):
             displayed is written, which avoids tearing. If a slot is given and it is the
             displayed one, the panel can show a partly updated frame during the write.
         """
+        controller = self._get_controller()
         if slot_number is None:
-            displayed = self._controller.displayed_slot()
+            displayed = controller.displayed_slot()
             slot_number = next(slot for slot in self.buffer_slots if slot != displayed)
-        self._controller.write_slot(slot_number, as_numpy(display))
-        self._controller.display_slot(slot_number)
+        controller.write_slot(slot_number, as_numpy(display))
+        controller.display_slot(slot_number)
+
+    def _get_controller(self):
+        """The controller, or a RuntimeError if the SLM is closed."""
+        if self._controller is None:
+            raise RuntimeError("Failed to access the Hamamatsu SLM: it is closed.")
+        return self._controller
 
     def set_slot_number(self, slot_number=0):
         """
@@ -872,7 +897,7 @@ class HamamatsuUSB(SLM):
         slot_number : int
             The number of the frame memory slot. Defaults to 0.
         """
-        self._controller.display_slot(slot_number)
+        self._get_controller().display_slot(slot_number)
 
     def get_display(self):
         """
@@ -888,10 +913,11 @@ class HamamatsuUSB(SLM):
         RuntimeError
             If the display address does not point at the start of a slot.
         """
-        slot = self._controller.displayed_slot()
+        controller = self._get_controller()
+        slot = controller.displayed_slot()
         if slot is None:
             raise RuntimeError("Failed to read the display: it does not show a whole slot.")
-        return self._controller.read_slot(slot)
+        return controller.read_slot(slot)
 
     def get_temperature(self):
         """
@@ -902,9 +928,10 @@ class HamamatsuUSB(SLM):
         (float, float)
             ``(head_temperature, controller_temperature)`` in degrees Celsius.
         """
-        head = self._controller.read_word(WORD_HEAD_TEMPERATURE) / 256
-        controller = self._controller.read_word(WORD_CONTROLLER_TEMPERATURE)
-        return (head, controller * 503.975 / 4096 - 273.15)
+        controller = self._get_controller()
+        head = controller.read_word(WORD_HEAD_TEMPERATURE) / 256
+        electronics = controller.read_word(WORD_CONTROLLER_TEMPERATURE)
+        return (head, electronics * 503.975 / 4096 - 273.15)
 
     def get_led_status(self):
         """
@@ -916,7 +943,7 @@ class HamamatsuUSB(SLM):
             The raw 16-bit register word. Unlike :meth:`.Hamamatsu.get_led_status`, this is
             not a list.
         """
-        return self._controller.read_word(WORD_LED)
+        return self._get_controller().read_word(WORD_LED)
 
     def get_io_status(self):
         """
@@ -927,7 +954,7 @@ class HamamatsuUSB(SLM):
         int
             The raw 16-bit register word.
         """
-        return self._controller.read_word(WORD_IO)
+        return self._get_controller().read_word(WORD_IO)
 
     @staticmethod
     def info(verbose=True):
@@ -967,5 +994,6 @@ class HamamatsuUSB(SLM):
         """Release the USB interface. Safe to call repeatedly, and on a failed ``__init__``."""
         transport = getattr(self, "_transport", None)
         self._transport = None
+        self._controller = None
         if transport is not None:
             transport.close()
