@@ -10,7 +10,13 @@ import numpy as np
 import pytest
 
 import slmsuite.hardware.slms.hamamatsu_usb as hamamatsu_usb
-from slmsuite.hardware.slms.hamamatsu_usb import _BulkOnlyTransport, _cdb, _Controller, _Geometry
+from slmsuite.hardware.slms.hamamatsu_usb import (
+    HamamatsuUSB,
+    _BulkOnlyTransport,
+    _cdb,
+    _Controller,
+    _Geometry,
+)
 
 EP_OUT = 0x01
 EP_IN = 0x81
@@ -20,9 +26,15 @@ BLOCK = 512
 class FakeUSBError(Exception):
     """Stands in for ``usb.core.USBError``."""
 
+    errno = None
+
 
 class FakeUSBTimeoutError(FakeUSBError):
     """Stands in for ``usb.core.USBTimeoutError``."""
+
+
+class FakeNoBackendError(Exception):
+    """Stands in for ``usb.core.NoBackendError``."""
 
 
 class FakeDevice:
@@ -167,21 +179,23 @@ class FakeDevice:
 @pytest.fixture
 def fake_usb(monkeypatch):
     """Replace the module's ``usb`` with a namespace of fakes, and log the util calls."""
-    released = []
+    (released, claimed) = ([], [])
     usb = SimpleNamespace(
         core=SimpleNamespace(
-            find=lambda **kwargs: None,
+            find=lambda **kwargs: [],
             USBError=FakeUSBError,
             USBTimeoutError=FakeUSBTimeoutError,
+            NoBackendError=FakeNoBackendError,
         ),
         util=SimpleNamespace(
-            claim_interface=lambda dev, interface: None,
+            claim_interface=lambda dev, interface: claimed.append(("claim", interface)),
             release_interface=lambda dev, interface: released.append(("release", interface)),
             dispose_resources=lambda dev: released.append(("dispose",)),
         ),
     )
     monkeypatch.setattr(hamamatsu_usb, "usb", usb)
     usb.released = released
+    usb.claimed = claimed
     return usb
 
 
@@ -575,6 +589,19 @@ class TestController:
         assert np.array_equal(controller.read_slot(2), frame)
         assert [cdb for cdb in device.cdbs if cdb[0] == 0xC1] == [_cdb(0xC1, 4, 2 * 480256, 938)]
 
+    @pytest.mark.parametrize(
+        ("address", "length"),
+        [(-512, 512), (819 * 1310720, 512), (819 * 1310720 - 512, 1024), (0, 0), (0, 100)],
+    )
+    def test_ddr_range(self, fake_usb, address, length):
+        """Transfers that start below 0, leave frame memory, or are not whole blocks raise."""
+        (controller, device) = make_controller(fake_usb)
+
+        with pytest.raises(ValueError, match=r"Invalid length|frame memory"):
+            controller.read_ddr(address, length)
+
+        assert [cdb for cdb in device.cdbs if cdb[1] == 4] == []
+
     def test_slot_rejects_bad_input(self, fake_usb, subtests):
         """Wrong dtype and out-of-frame-memory DDR ranges raise before any write."""
         (controller, device) = make_controller(fake_usb)
@@ -636,7 +663,12 @@ class TestController:
             device.regs[0x110] = 0x0100
             assert controller.displayed_slot() is None
 
-        with subtests.test("beyond the last slot"):
+        with subtests.test("first address past the last slot"):
+            end = 819 * 1310720 // 2
+            (device.regs[0x110], device.regs[0x112]) = (end & 0xFFFF, end >> 16)
+            assert controller.displayed_slot() is None
+
+        with subtests.test("far beyond the last slot"):
             (device.regs[0x110], device.regs[0x112]) = (0, 0x7FFF)
             assert controller.displayed_slot() is None
 
@@ -653,3 +685,342 @@ class TestController:
         (controller, device) = make_controller(fake_usb)
 
         assert controller.read_sd(0x5000) == device.sd[0x5000]
+
+
+class FakeUnit(FakeController):
+    """A fake controller that can also have a kernel driver bound or no configuration set."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.kernel_driver = False
+        self.configured = True
+        self.configuration_calls = 0
+
+    def is_kernel_driver_active(self, interface):
+        """Whether usb-storage is bound."""
+        return self.kernel_driver
+
+    def get_active_configuration(self):
+        """Raise like pyusb does for an unconfigured device."""
+        if not self.configured:
+            raise FakeUSBError("unconfigured device")
+        return object()
+
+    def set_configuration(self):
+        """Configure the device."""
+        self.configuration_calls += 1
+        self.configured = True
+
+
+FRAME_SHAPE = (1024, 1272)
+
+
+def random_frame(seed, shape=FRAME_SHAPE):
+    """A reproducible uint8 frame."""
+    return np.random.default_rng(seed).integers(0, 256, shape, dtype=np.uint8)
+
+
+def ddr_write_slots(device, start=0):
+    """Slots of the frame memory writes logged after the first ``start`` CDBs."""
+    cdbs = [struct.unpack(">BBIBHB", cdb) for cdb in device.cdbs[start:]]
+    return [addr // 1310720 for (op, space, addr, *_rest) in cdbs if (op, space) == (0xC1, 4)]
+
+
+class TestHamamatsuUSB:
+    """The SLM class: opening, double buffering, slot control and closing, on a fake unit."""
+
+    @pytest.fixture(autouse=True)
+    def devices(self):
+        """Every fake unit of a test, whose logged CDBs must all be safe."""
+        devices = []
+        yield devices
+        for device in devices:
+            assert_writes_are_safe(device)
+
+    @pytest.fixture
+    def open_slm(self, fake_usb, devices):
+        """A factory that opens a ``HamamatsuUSB`` on one fake unit and returns both."""
+
+        def open_slm(*args, device=None, **kwargs):
+            device = FakeUnit() if device is None else device
+            devices.append(device)
+            fake_usb.core.find = lambda **find_kwargs: [device]
+            kwargs.setdefault("settle_time_s", 0)
+            kwargs.setdefault("gpu", False)
+            return (HamamatsuUSB(*args, **kwargs), device)
+
+        return open_slm
+
+    def test_open_sets_shape_and_shows_zero_phase(self, open_slm, fake_usb, subtests):
+        """The resolution comes from the geometry, and zero phase is shown from slot 1."""
+        (slm, device) = open_slm()
+
+        with subtests.test("shape and bit depth"):
+            assert (slm.shape, slm.bitdepth) == (FRAME_SHAPE, 8)
+
+        with subtests.test("the zero frame is written to the buffer slot that is not displayed"):
+            assert ddr_write_slots(device) == [1]
+            assert np.array_equal(slm.get_display(), slm.display)
+
+        with subtests.test("interface 0 is claimed once"):
+            assert fake_usb.claimed == [("claim", 0)]
+
+    def test_open_792_head(self, open_slm):
+        """The resolution of the 792x600 head is taken from the geometry."""
+        (slm, _) = open_slm(device=FakeUnit(head_1272=False))
+
+        assert slm.shape == (600, 792)
+
+    @pytest.mark.parametrize("resolution", [(1272, 1024), [1272, 1024]])
+    def test_matching_resolution_is_accepted(self, open_slm, resolution):
+        """A resolution that equals the geometry, as a tuple or list, is fine."""
+        (slm, _) = open_slm(resolution=resolution)
+
+        assert slm.shape == FRAME_SHAPE
+
+    def test_conflicting_resolution_releases(self, open_slm, fake_usb):
+        """A resolution that contradicts the geometry raises and leaves nothing claimed."""
+        with pytest.raises(ValueError, match="resolution") as excinfo:
+            open_slm(resolution=(792, 600))
+
+        # excinfo keeps the half-built object alive, so __del__ cannot be what closed it
+        assert excinfo.value is not None
+        assert fake_usb.released == [("release", 0), ("dispose",)]
+
+    @pytest.mark.parametrize("buffer_slots", [(0,), (2, 2), (0, 819), (-1, 0)])
+    def test_bad_buffer_slots_release(self, open_slm, fake_usb, buffer_slots):
+        """Fewer than two distinct slots, or slots outside frame memory, raise ValueError."""
+        with pytest.raises(ValueError, match="buffer_slots") as excinfo:
+            open_slm(buffer_slots=buffer_slots)
+
+        # excinfo keeps the half-built object alive, so __del__ cannot be what closed it
+        assert excinfo.value is not None
+        assert fake_usb.released == [("release", 0), ("dispose",)]
+
+    def test_double_buffer(self, open_slm, subtests):
+        """Default writes alternate between slots 0 and 1, and the display follows."""
+        (slm, device) = open_slm()
+        start = len(device.cdbs)
+        frames = [random_frame(1), random_frame(2)]
+
+        slm.set_phase(frames[0])
+        first = (device.regs[0x110], device.regs[0x112])
+        shown = slm.get_display()
+        slm.set_phase(frames[1])
+        second = (device.regs[0x110], device.regs[0x112])
+
+        with subtests.test("slots 0 then 1"):
+            assert ddr_write_slots(device, start) == [0, 1]
+
+        with subtests.test("reg 0x44 alternates between slot 0 and slot 1"):
+            assert (first, second) == ((0, 0), (0, 0xA))
+
+        with subtests.test("get_display equals the display"):
+            assert np.array_equal(shown, frames[0])
+            assert np.array_equal(slm.get_display(), slm.display)
+
+        with subtests.test("the other slot still holds the previous frame"):
+            assert np.array_equal(slm._controller.read_slot(0), frames[0])
+
+    def test_custom_buffer_slots(self, open_slm):
+        """The default writes alternate between the requested slots."""
+        (slm, device) = open_slm(buffer_slots=(7, 9))
+        start = len(device.cdbs)
+
+        for seed in range(3):
+            slm.set_phase(random_frame(seed))
+
+        assert ddr_write_slots(device, start) == [9, 7, 9]
+
+    def test_explicit_slot(self, open_slm, subtests):
+        """An explicit slot is written and displayed, and the next default goes to a buffer."""
+        (slm, device) = open_slm()
+        start = len(device.cdbs)
+        explicit = random_frame(3)
+
+        slm.set_phase(explicit, slot_number=4)
+
+        with subtests.test("slot 4 is written and displayed"):
+            assert ddr_write_slots(device, start) == [4]
+            assert slm._controller.displayed_slot() == 4
+            assert np.array_equal(slm.get_display(), explicit)
+
+        with subtests.test("the next default write goes to the first buffer slot"):
+            slm.set_phase(random_frame(4))
+            assert ddr_write_slots(device, start) == [4, 0]
+            assert slm._controller.displayed_slot() == 0
+
+    def test_set_slot_number(self, open_slm, subtests):
+        """Switching slots changes the displayed frame but not ``phase`` or ``display``."""
+        (slm, _) = open_slm()
+        frame = random_frame(5)
+        slm.set_phase(frame, slot_number=5)
+        slm.set_phase(random_frame(6))
+        (phase, display) = (slm.phase.copy(), slm.display.copy())
+
+        slm.set_slot_number(5)
+
+        with subtests.test("the hardware shows slot 5"):
+            assert np.array_equal(slm.get_display(), frame)
+
+        with subtests.test("the software state is untouched"):
+            assert np.array_equal(slm.phase, phase)
+            assert np.array_equal(slm.display, display)
+
+    def test_set_slot_number_range(self, open_slm):
+        """A slot outside frame memory raises ValueError."""
+        (slm, _) = open_slm()
+
+        with pytest.raises(ValueError, match="slot"):
+            slm.set_slot_number(819)
+
+    def test_get_display_without_slot_raises(self, open_slm):
+        """A display address that is not a slot start cannot be read back."""
+        (slm, device) = open_slm()
+        device.regs[0x110] = 0x0100
+
+        with pytest.raises(RuntimeError, match="slot"):
+            slm.get_display()
+
+    def test_refuses_dvi(self, open_slm, fake_usb):
+        """DVI mode raises, leaves the mode alone, and releases the interface."""
+        device = FakeUnit()
+        device.regs[0x128] = 0x00
+
+        with pytest.raises(RuntimeError, match="DVI") as excinfo:
+            open_slm(device=device)
+
+        # excinfo keeps the half-built object alive, so __del__ cannot be what closed it
+        assert excinfo.value is not None
+        assert fake_usb.released == [("release", 0), ("dispose",)]
+        assert device.regs[0x128] == 0x00
+        assert [cdb for cdb in device.cdbs if cdb[0] == 0xC1] == []
+
+    def test_kernel_driver_bound(self, open_slm, fake_usb):
+        """A bound usb-storage raises with the quirk, and is neither detached nor claimed."""
+        device = FakeUnit()
+        device.kernel_driver = True
+
+        with pytest.raises(RuntimeError, match="quirks=0661:5101:i"):
+            open_slm(device=device)
+
+        assert fake_usb.claimed == []
+        assert device.cdbs == []
+
+    @pytest.mark.parametrize("configured", [True, False])
+    def test_configuration_is_set_only_when_missing(self, open_slm, configured):
+        """``set_configuration`` runs only if there is no active configuration."""
+        device = FakeUnit()
+        device.configured = configured
+
+        open_slm(device=device)
+
+        assert device.configuration_calls == (0 if configured else 1)
+
+    def test_claim_failure_says_in_use(self, open_slm, fake_usb):
+        """A busy interface raises an error that says the device is in use."""
+
+        def busy(dev, interface):
+            raise FakeUSBError("Resource busy")
+
+        fake_usb.util.claim_interface = busy
+
+        with pytest.raises(RuntimeError, match="in use"):
+            open_slm()
+
+        assert fake_usb.released == [("dispose",)]
+
+    def test_close_idempotent(self, open_slm, fake_usb, subtests):
+        """Closing twice releases once, later writes raise, and a half-built object is safe."""
+        (slm, _) = open_slm()
+
+        slm.close()
+        slm.close()
+
+        with subtests.test("released once"):
+            assert fake_usb.released == [("release", 0), ("dispose",)]
+
+        with subtests.test("writes after close raise"), pytest.raises(RuntimeError, match="closed"):
+            slm.set_phase(random_frame(7))
+
+        with subtests.test("close and __del__ on an object whose init failed"):
+            half = HamamatsuUSB.__new__(HamamatsuUSB)
+            half.close()
+            half.__del__()
+
+    def test_no_device(self, fake_usb):
+        """No attached unit raises with a hint about cable, power and permissions."""
+        fake_usb.core.find = lambda **kwargs: []
+
+        with pytest.raises(RuntimeError, match="No Hamamatsu"):
+            HamamatsuUSB(gpu=False)
+
+    def test_no_libusb_backend(self, fake_usb):
+        """A missing libusb backend raises and names libusb-1.0."""
+
+        def no_backend(**kwargs):
+            raise FakeNoBackendError("no backend")
+
+        fake_usb.core.find = no_backend
+
+        with pytest.raises(RuntimeError, match=r"libusb-1\.0"):
+            HamamatsuUSB(gpu=False)
+
+    def test_no_pyusb(self, monkeypatch):
+        """Without pyusb the constructor raises an ImportError with the install command."""
+        monkeypatch.setattr(hamamatsu_usb, "usb", None)
+
+        with pytest.raises(ImportError, match="pip install pyusb"):
+            HamamatsuUSB(gpu=False)
+
+    @pytest.mark.parametrize("call", ["is_kernel_driver_active", "claim_interface"])
+    def test_permission_denied_names_udev(self, open_slm, fake_usb, call):
+        """EACCES from the open sequence raises with the device node and the udev hint."""
+        error = FakeUSBError("Access denied")
+        error.errno = 13
+        device = FakeUnit()
+
+        def denied(*args):
+            raise error
+
+        if call == "claim_interface":
+            fake_usb.util.claim_interface = denied
+        else:
+            device.is_kernel_driver_active = denied
+
+        with pytest.raises(RuntimeError, match=r"/dev/bus/usb/001/004.*udev"):
+            open_slm(device=device)
+
+        assert fake_usb.released == [("dispose",)]
+
+    def test_positional_arguments_mirror_windows_class(self, open_slm):
+        """Serial number, then wavelength, as in ``Hamamatsu``, and ``verbose`` is accepted."""
+        (slm, _) = open_slm(None, 0.76, verbose=True)
+
+        assert slm.wav_um == 0.76
+
+    def test_serial_number_is_not_implemented(self, open_slm, fake_usb):
+        """Choosing by serial number raises before any device is opened."""
+        with pytest.raises(NotImplementedError, match="serial_number"):
+            open_slm(serial_number="0805241")
+
+        assert fake_usb.claimed == []
+
+    def test_default_write_with_unaligned_display(self, open_slm):
+        """If reg 0x44 is not at a slot start, the first buffer slot is written."""
+        (slm, device) = open_slm()
+        device.regs[0x110] = 0x0100
+        start = len(device.cdbs)
+
+        slm.set_phase(random_frame(8))
+
+        assert ddr_write_slots(device, start) == [0]
+
+    def test_two_devices_ask_for_serial_number(self, fake_usb):
+        """More than one attached unit raises and asks for a serial number."""
+        fake_usb.core.find = lambda **kwargs: [FakeUnit(), FakeUnit()]
+
+        with pytest.raises(RuntimeError, match="serial_number"):
+            HamamatsuUSB(gpu=False)
+
+        assert fake_usb.claimed == []
