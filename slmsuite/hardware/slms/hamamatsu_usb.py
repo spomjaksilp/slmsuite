@@ -54,6 +54,12 @@ REG_DISPLAY_ADDRESS = 0x44
 WORD_GEOMETRY = 0x13C
 WORD_MODE = 0x128
 MODE_USB_BIT = 0x10
+WORD_SD_STATUS = 0x242
+SD_SERIAL_SECTOR = 0x5000
+WORD_HEAD_TEMPERATURE = 0x22C
+WORD_CONTROLLER_TEMPERATURE = 0x234
+WORD_LED = 0x3F4
+WORD_IO = 0x3EC
 
 
 def _cdb(op, space, addr=0, nblocks=1):
@@ -367,6 +373,21 @@ class _Controller:
         """Read one 512-byte sector of the SD card."""
         return self._transport.command(_cdb(CDB_READ, SPACE_SD, sector), data_in=BLOCK_SIZE)
 
+    def serial_number(self):
+        """
+        Read the head serial number from the SD card.
+
+        Returns
+        -------
+        str OR None
+            The NUL-terminated ASCII string in SD sector 0x5000, or None if the SD card is not
+            ready (it is ready only when the low nibble of register word 0x242 is 1) or the sector is empty.
+        """
+        if self.read_word(WORD_SD_STATUS) & 0xF != 1:
+            return None
+        raw = self.read_sd(SD_SERIAL_SECTOR).split(b"\0", 1)[0]
+        return raw.decode("ascii", errors="replace").strip() or None
+
     def geometry(self):
         """
         Panel geometry, selected by the low word of register 0x4F and cached.
@@ -456,9 +477,19 @@ def _access_denied(error):
     return getattr(error, "errno", None) == errno.EACCES
 
 
-def _open_device():
+def _find_devices():
+    """List the attached controllers, as unopened pyusb devices."""
+    if usb is None:
+        raise ImportError("HamamatsuUSB requires pyusb. Install it with `pip install pyusb`.")
+    try:
+        return list(usb.core.find(find_all=True, idVendor=VENDOR_ID, idProduct=PRODUCT_ID))
+    except usb.core.NoBackendError as error:
+        raise RuntimeError("No USB backend found. Install libusb-1.0.") from error
+
+
+def _claim(device):
     """
-    Find the one attached controller, check that usb-storage has not claimed it, and claim it.
+    Check that usb-storage has not claimed a device, configure it if needed, and claim it.
 
     Returns
     -------
@@ -467,28 +498,10 @@ def _open_device():
 
     Raises
     ------
-    ImportError
-        If pyusb is not installed.
     RuntimeError
-        If libusb is missing, no or several devices are found, usb-storage is bound to the
-        device, or the interface is in use.
+        If usb-storage is bound to the device, the user lacks permission, or the interface is
+        in use. The device is disposed of in each case.
     """
-    if usb is None:
-        raise ImportError("HamamatsuUSB requires pyusb. Install it with `pip install pyusb`.")
-    try:
-        devices = list(usb.core.find(find_all=True, idVendor=VENDOR_ID, idProduct=PRODUCT_ID))
-    except usb.core.NoBackendError as error:
-        raise RuntimeError("No USB backend found. Install libusb-1.0.") from error
-    if not devices:
-        raise RuntimeError(
-            f"No Hamamatsu SLM found ({VENDOR_ID:04x}:{PRODUCT_ID:04x}). Check the USB cable, "
-            "the power and the permissions on the device node."
-        )
-    if len(devices) > 1:
-        raise RuntimeError(
-            f"Found {len(devices)} Hamamatsu SLMs. Pass serial_number to choose one."
-        )
-    device = devices[0]
     try:
         if device.is_kernel_driver_active(0):
             raise RuntimeError(
@@ -522,6 +535,98 @@ def _open_device():
     return device
 
 
+def _probe_serial(device):
+    """
+    Open a device briefly to read its serial number, then release it.
+
+    Returns
+    -------
+    str OR None
+        The serial number, or None if the device is busy, unreadable or has no SD card ready.
+        Nothing is raised for these.
+    """
+    try:
+        transport = _BulkOnlyTransport(_claim(device))
+    except (RuntimeError, usb.core.USBError) as error:
+        logger.debug("Could not open the Hamamatsu SLM to read its serial number: %s", error)
+        return None
+    try:
+        return _Controller(transport).serial_number()
+    except (RuntimeError, usb.core.USBError) as error:
+        logger.debug("Could not read the serial number of the Hamamatsu SLM: %s", error)
+        return None
+    finally:
+        transport.close()
+
+
+def _serials_match(requested, found):
+    """Whether either serial number contains the other, like :class:`.Hamamatsu`."""
+    return bool(found) and (requested in found or found in requested)
+
+
+def _describe(devices, serials):
+    """List devices and serial numbers for an error message."""
+    return "; ".join(
+        f"bus {device.bus} address {device.address}: {serial or 'serial unreadable (busy or no SD card)'}"
+        for (device, serial) in zip(devices, serials, strict=True)
+    )
+
+
+def _open_device(serial_number=None, device=None):
+    """
+    Find a controller, check that usb-storage has not claimed it, and claim it.
+
+    Parameters
+    ----------
+    serial_number : str OR None
+        Pick the device whose serial number contains this string or is contained in it.
+    device : (int, int) OR None
+        Pick the device at this USB ``(bus, address)``.
+
+    Returns
+    -------
+    pyusb device
+        The device, with interface 0 claimed. Release it with :meth:`_BulkOnlyTransport.close`.
+
+    Raises
+    ------
+    ImportError
+        If pyusb is not installed.
+    RuntimeError
+        If libusb is missing, no device or no unique device is found, usb-storage is bound to
+        the device, or the interface is in use.
+    """
+    devices = _find_devices()
+    if device is not None:
+        (bus, address) = device
+        devices = [dev for dev in devices if (dev.bus, dev.address) == (bus, address)]
+        if not devices:
+            raise RuntimeError(f"No Hamamatsu SLM found at USB bus {bus} address {address}.")
+    if not devices:
+        raise RuntimeError(
+            f"No Hamamatsu SLM found ({VENDOR_ID:04x}:{PRODUCT_ID:04x}). Check the USB cable, "
+            "the power and the permissions on the device node."
+        )
+    if serial_number is None and len(devices) == 1:
+        return _claim(devices[0])
+    serials = [_probe_serial(dev) for dev in devices]
+    found = _describe(devices, serials)
+    if serial_number is None:
+        raise RuntimeError(
+            f"Found {len(devices)} Hamamatsu SLMs ({found}). Pass serial_number or device to "
+            "choose one."
+        )
+    matches = [
+        dev
+        for (dev, serial) in zip(devices, serials, strict=True)
+        if _serials_match(serial_number, serial)
+    ]
+    if len(matches) != 1:
+        problem = "Could not find" if not matches else "Found several matches for"
+        raise RuntimeError(f"{problem} '{serial_number}'. Found: {found}.")
+    return _claim(matches[0])
+
+
 class HamamatsuUSB(SLM):
     """
     Hamamatsu LCOS-SLM X15213 on Linux, driven over USB without the vendor DLL.
@@ -552,6 +657,7 @@ class HamamatsuUSB(SLM):
         verbose=None,
         *,
         buffer_slots=(0, 1),
+        device=None,
         **kwargs,
     ):
         """
@@ -564,8 +670,12 @@ class HamamatsuUSB(SLM):
         Parameters
         ----------
         serial_number : str OR None
-            Reserved for choosing among several devices. Anything but ``None`` currently raises
-            ``NotImplementedError``.
+            Choose the device whose serial number contains this string or is contained in it,
+            like :class:`.Hamamatsu`. Reading a serial number briefly opens each candidate.
+            Required if several devices are attached, unless ``device`` is given. If a serial
+            number is given, devices whose serial number cannot be read never match.
+            Available as the attribute :attr:`serial_number`, which is ``None`` if the
+            controller's SD card is not ready. Also the default :attr:`name`.
         wav_um : float
             Wavelength of operation in microns. Defaults to 1 um.
         resolution : (int, int) OR None
@@ -579,6 +689,8 @@ class HamamatsuUSB(SLM):
         buffer_slots : tuple of int
             At least two distinct frame memory slots that :meth:`set_phase` alternates between.
             Defaults to slots 0 and 1.
+        device : (int, int) OR None
+            Choose the device at this USB ``(bus, address)``, as listed by :meth:`info`.
         **kwargs
             Passed to :class:`.SLM`, for instance ``name`` and ``settle_time_s``.
 
@@ -586,20 +698,22 @@ class HamamatsuUSB(SLM):
         ------
         ImportError
             If pyusb is not installed.
-        NotImplementedError
-            If ``serial_number`` is given.
         RuntimeError
-            If no device, several devices, or a device in DVI mode is found, the kernel driver
-            is bound, the user lacks permission, or the device is in use.
+            If no device, no or several devices matching ``serial_number`` and ``device``, or a
+            device in DVI mode is found, the kernel driver is bound, the user lacks permission,
+            or the device is in use. The message lists the serial numbers found.
         ValueError
             If ``resolution`` or ``buffer_slots`` do not fit the device.
         """
-        if serial_number is not None:
-            raise NotImplementedError("serial_number selection is not implemented yet.")
-        self.serial_number = serial_number
-        self._transport = _BulkOnlyTransport(_open_device())
+        self.serial_number = None
+        self._transport = _BulkOnlyTransport(_open_device(serial_number, device))
         try:
             self._controller = _Controller(self._transport)
+            self.serial_number = self._controller.serial_number()
+            logger.debug(
+                "Firmware version %r.",
+                self._controller.version().split(b"\0", 1)[0].decode(errors="replace"),
+            )
             if not self._controller.is_usb_mode():
                 raise RuntimeError(
                     "The Hamamatsu SLM is in DVI mode. Switch it to USB/trigger mode with "
@@ -608,7 +722,8 @@ class HamamatsuUSB(SLM):
             geometry = self._controller.geometry()
             if verbose:
                 logger.info(
-                    "Opened the Hamamatsu SLM %dx%d with %d frame slots.",
+                    "Opened the Hamamatsu SLM %s, %dx%d with %d frame slots.",
+                    self.serial_number,
                     geometry.width,
                     geometry.height,
                     geometry.slots,
@@ -626,6 +741,8 @@ class HamamatsuUSB(SLM):
                     f"Invalid buffer_slots {self.buffer_slots}, expected at least two distinct "
                     f"slots in 0..{geometry.slots - 1}."
                 )
+            if self.serial_number:
+                kwargs.setdefault("name", self.serial_number)
             super().__init__(
                 resolution=(geometry.width, geometry.height),
                 bitdepth=8,
@@ -692,6 +809,76 @@ class HamamatsuUSB(SLM):
         if slot is None:
             raise RuntimeError("Failed to read the display: it does not show a whole slot.")
         return self._controller.read_slot(slot)
+
+    def get_temperature(self):
+        """
+        Read the temperatures of the LCOS-SLM head and the controller.
+
+        Returns
+        -------
+        (float, float)
+            ``(head_temperature, controller_temperature)`` in degrees Celsius.
+        """
+        head = self._controller.read_word(WORD_HEAD_TEMPERATURE) / 256
+        controller = self._controller.read_word(WORD_CONTROLLER_TEMPERATURE)
+        return (head, controller * 503.975 / 4096 - 273.15)
+
+    def get_led_status(self):
+        """
+        Read the LED status register.
+
+        Returns
+        -------
+        int
+            The raw 16-bit register word. Unlike :meth:`.Hamamatsu.get_led_status`, this is
+            not a list.
+        """
+        return self._controller.read_word(WORD_LED)
+
+    def get_io_status(self):
+        """
+        Read the IO status register.
+
+        Returns
+        -------
+        int
+            The raw 16-bit register word.
+        """
+        return self._controller.read_word(WORD_IO)
+
+    @staticmethod
+    def info(verbose=True):
+        """
+        List the attached controllers and their serial numbers.
+
+        Each device is opened briefly to read its serial number, so a device that another
+        process or instance holds, or whose SD card is not ready, is listed with serial
+        ``None``. Nothing is raised for these devices.
+
+        Parameters
+        ----------
+        verbose : bool
+            Whether to print one line per device.
+
+        Returns
+        -------
+        list of (int, int, str OR None)
+            The USB bus, address and serial number of each device. Pass the first two as
+            ``device`` to the constructor.
+
+        Raises
+        ------
+        ImportError
+            If pyusb is not installed.
+        RuntimeError
+            If libusb is missing.
+        """
+        devices = _find_devices()
+        listing = [(dev.bus, dev.address, _probe_serial(dev)) for dev in devices]
+        if verbose:
+            for bus, address, serial in listing:
+                print(f"bus {bus} address {address}: {serial}")
+        return listing
 
     def close(self):
         """Release the USB interface. Safe to call repeatedly, and on a failed ``__init__``."""

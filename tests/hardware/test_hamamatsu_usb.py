@@ -2,7 +2,13 @@
 Unit tests for the Hamamatsu USB driver, run against a fake pyusb device.
 """
 
+import logging
+import os
+import re
+import statistics
 import struct
+import threading
+import time
 from array import array
 from types import SimpleNamespace
 
@@ -410,11 +416,12 @@ class FakeController(FakeDevice):
     ``cdbs``, inherited from :class:`FakeDevice`.
     """
 
-    def __init__(self, head_1272=True, fault=None):
+    def __init__(self, head_1272=True, fault=None, serial="LSH0000000", address=4):
         super().__init__(fault)
-        self.regs = {0x13C: 1 if head_1272 else 0, 0x128: 0x10}
+        self.address = address
+        self.regs = {0x13C: 1 if head_1272 else 0, 0x128: 0x10, 0x242: 1}
         self.ddr = {}
-        self.sd = {0x5000: b"LSH0000000\0".ljust(BLOCK, b"\0")}
+        self.sd = {0x5000: serial.encode().ljust(BLOCK, b"\0")}
 
     def serve(self, cdb, length):
         """Answer a read CDB from the registers, DDR or SD card."""
@@ -999,13 +1006,6 @@ class TestHamamatsuUSB:
 
         assert slm.wav_um == 0.76
 
-    def test_serial_number_is_not_implemented(self, open_slm, fake_usb):
-        """Choosing by serial number raises before any device is opened."""
-        with pytest.raises(NotImplementedError, match="serial_number"):
-            open_slm(serial_number="0805241")
-
-        assert fake_usb.claimed == []
-
     def test_default_write_with_unaligned_display(self, open_slm):
         """If reg 0x44 is not at a slot start, the first buffer slot is written."""
         (slm, device) = open_slm()
@@ -1016,11 +1016,366 @@ class TestHamamatsuUSB:
 
         assert ddr_write_slots(device, start) == [0]
 
-    def test_two_devices_ask_for_serial_number(self, fake_usb):
-        """More than one attached unit raises and asks for a serial number."""
-        fake_usb.core.find = lambda **kwargs: [FakeUnit(), FakeUnit()]
+    @pytest.fixture
+    def attach(self, fake_usb, devices):
+        """A factory that attaches several fake units, with the given serials, at addresses 4..."""
 
-        with pytest.raises(RuntimeError, match="serial_number"):
+        def attach(*serials):
+            units = [FakeUnit(serial=serial, address=4 + i) for (i, serial) in enumerate(serials)]
+            devices.extend(units)
+            fake_usb.core.find = lambda **kwargs: list(units)
+            return units
+
+        return attach
+
+    def test_two_devices_ask_for_serial_number(self, attach, fake_usb):
+        """More than one attached unit raises, listing the serials found, and claims nothing."""
+        attach("LSH0805241", "LSH0912345")
+
+        with pytest.raises(RuntimeError, match=r"LSH0805241.*LSH0912345.*serial_number"):
             HamamatsuUSB(gpu=False)
 
-        assert fake_usb.claimed == []
+        assert fake_usb.released.count(("release", 0)) == len(fake_usb.claimed)
+
+    def test_select_by_serial(self, attach, subtests):
+        """A serial number picks the unit by the two-way substring rule of the Windows class."""
+        units = attach("LSH0805241", "LSH0912345")
+
+        for requested in ("0805241", "LSH0805241", "xxLSH0805241"):
+            with subtests.test(requested=requested):
+                slm = HamamatsuUSB(serial_number=requested, gpu=False, settle_time_s=0)
+
+                assert (slm.serial_number, slm.name) == ("LSH0805241", "LSH0805241")
+                assert ddr_write_slots(units[0]) != []
+                assert ddr_write_slots(units[1]) == []
+
+                slm.close()
+                units[0].cdbs.clear()
+
+    def test_name_can_be_overridden(self, attach):
+        """The name defaults to the serial number but an explicit name wins."""
+        attach("LSH0805241")
+
+        slm = HamamatsuUSB(gpu=False, settle_time_s=0, name="slm_759")
+
+        assert (slm.name, slm.serial_number) == ("slm_759", "LSH0805241")
+
+    def test_wrong_serial_lists_serials(self, attach, fake_usb):
+        """An unknown serial number raises, lists the serials found, and leaves nothing claimed."""
+        attach("LSH0805241", "LSH0912345")
+
+        with pytest.raises(RuntimeError, match=r"Could not find '999'.*LSH0805241.*LSH0912345"):
+            HamamatsuUSB(serial_number="999", gpu=False)
+
+        assert fake_usb.released.count(("release", 0)) == len(fake_usb.claimed)
+
+    def test_ambiguous_serial_raises(self, attach):
+        """A serial number that matches several units raises instead of guessing."""
+        attach("LSH0805241", "LSH0805242")
+
+        with pytest.raises(RuntimeError, match="several matches"):
+            HamamatsuUSB(serial_number="LSH08052", gpu=False)
+
+    def test_serial_unavailable_without_sd_card(self, attach, subtests):
+        """Without an SD card the serial is None, and asking for one raises."""
+        (unit,) = attach("LSH0805241")
+        unit.regs[0x242] = 0
+
+        with subtests.test("not requested"):
+            slm = HamamatsuUSB(gpu=False, settle_time_s=0)
+
+            assert slm.serial_number is None
+
+            slm.close()
+
+        with subtests.test("requested"), pytest.raises(RuntimeError, match="serial unreadable"):
+            HamamatsuUSB(serial_number="0805241", gpu=False)
+
+    def test_select_by_address(self, attach, subtests):
+        """``device=(bus, address)`` picks the unit at that address."""
+        units = attach("LSH0805241", "LSH0912345")
+
+        with subtests.test("second unit"):
+            slm = HamamatsuUSB(device=(1, 5), gpu=False, settle_time_s=0)
+
+            assert slm.serial_number == "LSH0912345"
+            assert ddr_write_slots(units[0]) == []
+
+            slm.close()
+
+        with subtests.test("no unit there"), pytest.raises(RuntimeError, match="bus 2 address 5"):
+            HamamatsuUSB(device=(2, 5), gpu=False)
+
+    def test_temperature(self, open_slm):
+        """Registers 0x22C and 0x234 convert to degrees Celsius."""
+        (slm, device) = open_slm()
+        device.regs.update({0x22C: 0x1840, 0x234: 0x0A41})
+
+        (head, controller) = slm.get_temperature()
+
+        assert (head, controller) == (pytest.approx(24.25, abs=0.1), pytest.approx(49.8, abs=0.1))
+
+    def test_led_status(self, open_slm, subtests):
+        """The LED and IO status registers are returned as plain integers."""
+        (slm, device) = open_slm()
+        device.regs.update({0x3F4: 0x0101, 0x3EC: 0x0003})
+
+        with subtests.test("led"):
+            assert slm.get_led_status() == 257
+            assert type(slm.get_led_status()) is int
+
+        with subtests.test("io"):
+            assert slm.get_io_status() == 3
+
+    def test_info(self, fake_usb, subtests):
+        """``info`` lists every unit, and a busy one gets serial None without raising."""
+        units = [FakeUnit(serial="LSH0805241", address=4), FakeUnit(serial="LSH0912345", address=5)]
+        fake_usb.core.find = lambda **kwargs: list(units)
+
+        with subtests.test("both readable"):
+            assert HamamatsuUSB.info(verbose=False) == [
+                (1, 4, "LSH0805241"),
+                (1, 5, "LSH0912345"),
+            ]
+
+        def claim(dev, interface):
+            if dev is units[1]:
+                raise FakeUSBError("Resource busy")
+            fake_usb.claimed.append(("claim", interface))
+
+        fake_usb.util.claim_interface = claim
+
+        with subtests.test("one busy"):
+            assert HamamatsuUSB.info(verbose=False) == [(1, 4, "LSH0805241"), (1, 5, None)]
+
+        with subtests.test("everything is released"):
+            assert fake_usb.released.count(("release", 0)) == len(fake_usb.claimed)
+            assert fake_usb.released.count(("dispose",)) == 4
+
+    def test_info_prints_when_verbose(self, fake_usb, capsys):
+        """Verbose ``info`` prints one line per unit."""
+        fake_usb.core.find = lambda **kwargs: [FakeUnit(serial="LSH0805241")]
+
+        HamamatsuUSB.info()
+
+        assert "LSH0805241" in capsys.readouterr().out
+
+    def test_info_without_pyusb(self, monkeypatch):
+        """Without pyusb, ``info`` raises an ImportError with the install command."""
+        monkeypatch.setattr(hamamatsu_usb, "usb", None)
+
+        with pytest.raises(ImportError, match="pip install pyusb"):
+            HamamatsuUSB.info(verbose=False)
+
+
+hardware = pytest.mark.skipif(
+    not os.environ.get("SLMSUITE_TEST_HAMAMATSU_USB"),
+    reason="Set SLMSUITE_TEST_HAMAMATSU_USB=1 to test the attached Hamamatsu SLM.",
+)
+ADDRESS_SLOT_1 = 655360
+MAX_SLOT = 5
+TIMING_COUNT = 20
+TIMING_LIMITS_MS = {"driver": 45, "phase": 60, "switch": 5}
+
+
+def open_unit(**kwargs):
+    """Open the attached SLM without settle time."""
+    kwargs.setdefault("settle_time_s", 0)
+    kwargs.setdefault("gpu", False)
+    return HamamatsuUSB(**kwargs)
+
+
+def park(slm):
+    """Leave a zero frame displayed from slot 0, as the hardware tests promise."""
+    slm.set_phase(np.zeros(slm.shape, dtype=np.uint8), slot_number=0)
+
+
+def display_address(slm):
+    """Register 0x44, the displayed word address, read through the controller."""
+    return slm._controller.read_register(0x44)
+
+
+def median_ms(function):
+    """Median wall time of ``TIMING_COUNT`` calls in milliseconds."""
+    times = []
+    for _ in range(TIMING_COUNT):
+        start = time.perf_counter()
+        function()
+        times.append((time.perf_counter() - start) * 1e3)
+    return statistics.median(times)
+
+
+@hardware
+class TestHamamatsuUSBHardware:
+    """
+    Acceptance checks on the attached X15213, enabled by ``SLMSUITE_TEST_HAMAMATSU_USB``.
+
+    Only slots 0-5 are written, and every test leaves a zero frame displayed from slot 0.
+    The timings are logged at info level. Run with ``-s`` to see the temperatures.
+    """
+
+    @pytest.fixture(autouse=True)
+    def require_pyusb(self):
+        """Skip without pyusb."""
+        pytest.importorskip("usb")
+
+    @pytest.fixture(autouse=True)
+    def cdb_log(self, monkeypatch):
+        """Log every CDB of the test and check that all frame memory writes hit slots 0-5."""
+        log = []
+        command = _BulkOnlyTransport.command
+
+        def logged(self, cdb, *args, **kwargs):
+            log.append(cdb)
+            return command(self, cdb, *args, **kwargs)
+
+        monkeypatch.setattr(_BulkOnlyTransport, "command", logged)
+        yield log
+        unit = SimpleNamespace(cdbs=log)
+        assert_writes_are_safe(unit)
+        assert all(slot <= MAX_SLOT for slot in ddr_write_slots(unit))
+
+    @pytest.fixture
+    def slm(self):
+        """An open SLM that is parked and closed afterwards."""
+        slm = open_unit()
+        yield slm
+        park(slm)
+        slm.close()
+
+    def test_open(self):
+        """The SLM opens with the right shape, bit depth and serial, and ``info`` lists it."""
+        listed = HamamatsuUSB.info(verbose=False)
+        slm = open_unit()
+        try:
+            assert slm.shape == (1024, 1272)
+            assert slm.bitdepth == 8
+            assert re.fullmatch(r"LSH\d{7}", slm.serial_number)
+            assert any(serial == slm.serial_number for (_bus, _address, serial) in listed)
+        finally:
+            park(slm)
+            slm.close()
+
+    def test_status(self, slm, subtests):
+        """Temperatures are plausible and the status registers are integers."""
+        (head, controller) = slm.get_temperature()
+        print(f"temperatures: head {head:.2f} C, controller {controller:.2f} C")
+
+        with subtests.test("head temperature"):
+            assert 10 <= head <= 50
+
+        with subtests.test("controller temperature"):
+            assert 20 <= controller <= 80
+
+        with subtests.test("led and io"):
+            assert isinstance(slm.get_led_status(), int)
+            assert isinstance(slm.get_io_status(), int)
+
+    def test_readback(self, slm, subtests):
+        """Frames written with ``set_phase`` read back identically, in alternating slots."""
+        frames = [random_frame(10), random_frame(11)]
+
+        slm.set_phase(frames[0])
+        first = display_address(slm)
+        shown_first = slm.get_display()
+        slm.set_phase(frames[1])
+        second = display_address(slm)
+        shown_second = slm.get_display()
+
+        with subtests.test("first frame is displayed and identical"):
+            assert np.array_equal(shown_first, frames[0])
+
+        with subtests.test("second frame is displayed and identical"):
+            assert np.array_equal(shown_second, frames[1])
+
+        with subtests.test("register 0x44 alternates between slots 0 and 1"):
+            assert {first, second} == {0, ADDRESS_SLOT_1}
+
+        with subtests.test("the other buffer slot kept the first frame"):
+            slm.set_slot_number(0 if second == ADDRESS_SLOT_1 else 1)
+            assert np.array_equal(slm.get_display(), frames[0])
+
+    def test_explicit_slot(self, slm, subtests):
+        """Slot 5 can be written and displayed, and slot 0 shown again afterwards."""
+        buffered = random_frame(12)
+        frame = random_frame(13)
+        slm.set_phase(buffered, slot_number=0)
+
+        slm.set_phase(frame, slot_number=5)
+
+        with subtests.test("slot 5 is displayed and identical"):
+            assert np.array_equal(slm.get_display(), frame)
+
+        slm.set_slot_number(0)
+
+        with subtests.test("slot 0 is displayed again"):
+            assert np.array_equal(slm.get_display(), buffered)
+
+    def test_timing(self, slm, subtests):
+        """Median driver write, phase write and slot switch stay under their limits."""
+        logger = logging.getLogger(__name__)
+        integers = random_frame(14)
+        phase = np.random.default_rng(15).random(slm.shape) * 2 * np.pi
+        # set_phase(uint8) also computes and stores the equivalent float phase, which adds about
+        # 13 ms in the base class. It is logged only, and the driver path is asserted instead.
+        timings = {
+            "set_phase uint8": median_ms(lambda: slm.set_phase(integers)),
+            "driver": median_ms(lambda: slm._set_phase_hw(integers)),
+            "phase": median_ms(lambda: slm.set_phase(phase, phase_correct=False)),
+            "switch": median_ms(lambda: slm.set_slot_number(0)),
+        }
+        for name, value in timings.items():
+            limit = TIMING_LIMITS_MS.get(name)
+            logger.info(
+                "median %s: %.1f ms%s", name, value, "" if limit is None else f" (limit {limit} ms)"
+            )
+
+        for name, limit in TIMING_LIMITS_MS.items():
+            with subtests.test(name):
+                assert timings[name] < limit
+
+    def test_base_class_self_test(self, slm):
+        """The base class hardware self-test passes."""
+        assert slm.test() is True
+
+    def test_temperature_polling_during_uploads(self, slm):
+        """Polling the temperature from a thread does not corrupt uploads."""
+        stop = threading.Event()
+        (polls, errors) = ([], [])
+
+        def poll():
+            while not stop.is_set():
+                try:
+                    polls.append(slm.get_temperature())
+                except Exception as error:
+                    errors.append(error)
+                    return
+
+        thread = threading.Thread(target=poll)
+        thread.start()
+        try:
+            for seed in range(20, 30):
+                frame = random_frame(seed)
+                slm.set_phase(frame)
+                assert np.array_equal(slm.get_display(), frame)
+        finally:
+            stop.set()
+            thread.join()
+
+        assert errors == []
+        assert len(polls) > 0
+
+    def test_close_and_reopen(self):
+        """Closing twice is fine, a reopen works, and a second instance is refused."""
+        first = open_unit()
+        with pytest.raises(RuntimeError, match="in use"):
+            open_unit()
+        first.close()
+        first.close()
+
+        second = open_unit()
+        try:
+            assert second.get_display().shape == (1024, 1272)
+        finally:
+            park(second)
+            second.close()
