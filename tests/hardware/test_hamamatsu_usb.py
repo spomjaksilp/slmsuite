@@ -6,10 +6,11 @@ import struct
 from array import array
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 import slmsuite.hardware.slms.hamamatsu_usb as hamamatsu_usb
-from slmsuite.hardware.slms.hamamatsu_usb import _BulkOnlyTransport, _cdb
+from slmsuite.hardware.slms.hamamatsu_usb import _BulkOnlyTransport, _cdb, _Controller, _Geometry
 
 EP_OUT = 0x01
 EP_IN = 0x81
@@ -54,6 +55,13 @@ class FakeDevice:
         """The bytes returned for a read of ``length`` bytes."""
         return bytes(i % 251 for i in range(length))
 
+    def serve(self, cdb, length):
+        """The bytes returned for a read command. Subclasses override this."""
+        return self.pattern(length)
+
+    def accept(self, cdb, data):
+        """Handle the data phase of a write command. Subclasses override this."""
+
     def _timeout(self, when):
         if self.fault == f"timeout_{when}":
             raise FakeUSBTimeoutError("timed out")
@@ -70,6 +78,7 @@ class FakeDevice:
     def write(self, endpoint, data, timeout=None):
         """Accept a CBW, or the data phase that follows a write command."""
         self.events.append(("write", endpoint, len(data), timeout))
+        assert isinstance(data, (bytes, array)), "pyusb converts other buffers slowly"
         self._check_halt(endpoint)
         if self._expect_data:
             self._timeout("data")
@@ -79,6 +88,7 @@ class FakeDevice:
                 self._halted.add(endpoint)
                 raise FakeUSBError("stall")
             self.written.append(bytes(data))
+            self.accept(self.cdbs[-1], bytes(data))
             self._expect_data = False
             self._queue = [self._csw()]
             return len(data)
@@ -95,7 +105,7 @@ class FakeDevice:
         if length and flags == 0x00:
             self._expect_data = True
             return sent
-        self._queue = ([self.pattern(length)] if length else []) + [self._csw()]
+        self._queue = ([self.serve(self.cdbs[-1], length)] if length else []) + [self._csw()]
         return sent
 
     def read(self, endpoint, length, timeout=None):
@@ -375,3 +385,271 @@ class TestBulkOnlyTransport:
         transport.close()
 
         assert fake_usb.released == [("dispose",)]
+
+
+class FakeController(FakeDevice):
+    """
+    A fake device that also behaves like the controller behind the transport.
+
+    It serves register words, a sparse DDR and SD sector 0x5000. Unwritten DDR reads as zeros
+    and unset registers read as 0. ``regs`` maps byte addresses to 16-bit words. The CDB log is
+    ``cdbs``, inherited from :class:`FakeDevice`.
+    """
+
+    def __init__(self, head_1272=True, fault=None):
+        super().__init__(fault)
+        self.regs = {0x13C: 1 if head_1272 else 0, 0x128: 0x10}
+        self.ddr = {}
+        self.sd = {0x5000: b"LSH0000000\0".ljust(BLOCK, b"\0")}
+
+    def serve(self, cdb, length):
+        """Answer a read CDB from the registers, DDR or SD card."""
+        (_op, space, addr, _zero, nblocks, _zero2) = struct.unpack(">BBIBHB", cdb)
+        if space == 1:
+            return b"V1.23".ljust(length, b"\0")
+        if space == 2:
+            return self.regs.get(addr, 0).to_bytes(2, "big").ljust(BLOCK, b"\0")
+        if space == 4:
+            return b"".join(self.ddr.get(addr + i * BLOCK, bytes(BLOCK)) for i in range(nblocks))
+        if space == 5:
+            return self.sd[addr]
+        raise AssertionError(f"unexpected read of space {space}")
+
+    def accept(self, cdb, data):
+        """Store the payload of a write CDB in the registers or DDR."""
+        (_op, space, addr, _zero, nblocks, _zero2) = struct.unpack(">BBIBHB", cdb)
+        assert len(data) == nblocks * BLOCK
+        if space == 2:
+            self.regs[addr] = int.from_bytes(data[:2], "big")
+        elif space == 4:
+            for i in range(nblocks):
+                self.ddr[addr + i * BLOCK] = data[i * BLOCK : (i + 1) * BLOCK]
+        else:
+            raise AssertionError(f"unexpected write to space {space}")
+
+
+def make_controller(fake_usb, **kwargs):
+    """A controller on a fresh fake controller device."""
+    device = FakeController(**kwargs)
+    return (_Controller(_BulkOnlyTransport(device)), device)
+
+
+def assert_writes_are_safe(device):
+    """No logged CDB writes to the SD card or MemCont, or to a register but 0x110 and 0x112."""
+    for cdb in device.cdbs:
+        (op, space, addr, *_rest) = struct.unpack(">BBIBHB", cdb)
+        if op == 0xC1:
+            assert space in (2, 4)
+            assert space != 2 or addr in (0x110, 0x112)
+
+
+class TestController:
+    """Register, DDR and SD access, and slot geometry, over the fake controller."""
+
+    def test_cdb_bytes(self, fake_usb, subtests):
+        """Each primitive issues the CDB from the protocol table."""
+        (controller, device) = make_controller(fake_usb)
+        frame = bytes(2 * BLOCK)
+
+        with subtests.test("version"):
+            controller.version()
+            assert device.cdbs[-1].hex() == "c0010000000000000100"
+
+        with subtests.test("read_word"):
+            controller.read_word(0x128)
+            assert device.cdbs[-1].hex() == "c0020000012800000100"
+
+        with subtests.test("write_word"):
+            controller.write_word(0x112, 0x32)
+            assert device.cdbs[-1].hex() == "c1020000011200000100"
+
+        with subtests.test("read_ddr"):
+            controller.read_ddr(0x1000, 2 * BLOCK)
+            assert device.cdbs[-1].hex() == "c0040000100000000200"
+
+        with subtests.test("write_ddr"):
+            controller.write_ddr(0x1000, frame)
+            assert device.cdbs[-1].hex() == "c1040000100000000200"
+
+        with subtests.test("read_sd"):
+            controller.read_sd(0x5000)
+            assert device.cdbs[-1].hex() == "c0050000500000000100"
+
+    def test_write_word_payload(self, fake_usb):
+        """A word write sends the big-endian value followed by 510 zero bytes."""
+        (controller, device) = make_controller(fake_usb)
+
+        controller.write_word(0x110, 0xABCD)
+
+        assert device.written == [b"\xab\xcd" + bytes(510)]
+
+    def test_read_word_and_register(self, fake_usb, subtests):
+        """A 32-bit register is the high word at r*4+2 shifted over the low word at r*4."""
+        (controller, device) = make_controller(fake_usb)
+        device.regs.update({0x110: 0x0001, 0x112: 0x0032})
+
+        with subtests.test("word"):
+            assert controller.read_word(0x112) == 0x32
+
+        with subtests.test("register"):
+            assert controller.read_register(0x44) == 0x320001
+
+    @pytest.mark.parametrize(
+        "address", [0x1F8, 0x1FA, 0x10E, 0x114, 0x111, 0x0, 0x4A * 4, 0x7E * 4]
+    )
+    def test_write_word_refuses_other_addresses(self, fake_usb, address):
+        """Only 0x110 and 0x112 are writable, and nothing is sent otherwise."""
+        (controller, device) = make_controller(fake_usb)
+
+        with pytest.raises(ValueError, match="address"):
+            controller.write_word(address, 0)
+
+        assert device.events == []
+
+    @pytest.mark.parametrize("value", [-1, 0x10000])
+    def test_write_word_refuses_bad_values(self, fake_usb, value):
+        """A value outside 0..0xFFFF raises before any traffic."""
+        (controller, device) = make_controller(fake_usb)
+
+        with pytest.raises(ValueError, match="value"):
+            controller.write_word(0x110, value)
+
+        assert device.events == []
+
+    def test_no_sd_write_path(self):
+        """The controller exposes no method that writes the SD card or MemCont."""
+        names = [name for name in dir(_Controller) if not name.startswith("__")]
+
+        assert [n for n in names if "sd" in n.lower() or "memcont" in n.lower()] == ["read_sd"]
+
+    def test_write_ddr_rejects_partial_blocks(self, fake_usb):
+        """DDR writes must be whole 512-byte blocks."""
+        (controller, device) = make_controller(fake_usb)
+
+        with pytest.raises(ValueError, match="512"):
+            controller.write_ddr(0, bytes(100))
+
+        assert device.events == []
+
+    @pytest.mark.parametrize(
+        ("reg", "expected"),
+        [
+            (0, _Geometry(792, 600, 800, 480256, 2235)),
+            (1, _Geometry(1272, 1024, 1280, 1310720, 819)),
+            (0x1234, _Geometry(1272, 1024, 1280, 1310720, 819)),
+        ],
+    )
+    def test_geometry(self, fake_usb, reg, expected):
+        """The low word of register 0x4F selects the panel geometry."""
+        (controller, device) = make_controller(fake_usb)
+        device.regs[0x13C] = reg
+
+        assert controller.geometry() == expected
+
+    def test_slot_round_trip(self, fake_usb, subtests):
+        """A random frame survives write_slot and read_slot, padded in DDR."""
+        (controller, device) = make_controller(fake_usb)
+        frame = np.random.default_rng(0).integers(0, 256, (1024, 1272), dtype=np.uint8)
+
+        controller.write_slot(3, frame)
+
+        with subtests.test("read back"):
+            assert np.array_equal(controller.read_slot(3), frame)
+
+        with subtests.test("one write command of the whole padded frame"):
+            assert len(device.written[0]) == 1280 * 1024
+
+        with subtests.test("stride and 8 zero pad bytes per row"):
+            raw = np.frombuffer(device.written[0], dtype=np.uint8).reshape(1024, 1280)
+            assert not raw[:, 1272:].any()
+            writes = [cdb for cdb in device.cdbs if cdb[0] == 0xC1]
+            assert writes == [_cdb(0xC1, 4, 3 * 1310720, 2560)]
+
+    def test_slot_round_trip_792(self, fake_usb):
+        """The 792x600 head pads rows to 800 and transfers a whole 938 blocks per slot."""
+        (controller, device) = make_controller(fake_usb, head_1272=False)
+        frame = np.random.default_rng(1).integers(0, 256, (600, 792), dtype=np.uint8)
+
+        controller.write_slot(2, frame)
+
+        assert np.array_equal(controller.read_slot(2), frame)
+        assert [cdb for cdb in device.cdbs if cdb[0] == 0xC1] == [_cdb(0xC1, 4, 2 * 480256, 938)]
+
+    def test_slot_rejects_bad_input(self, fake_usb, subtests):
+        """Wrong dtype and out-of-frame-memory DDR ranges raise before any write."""
+        (controller, device) = make_controller(fake_usb)
+
+        with subtests.test("dtype"), pytest.raises(ValueError, match="dtype"):
+            controller.write_slot(0, np.zeros((1024, 1272), dtype=np.uint16))
+
+        with subtests.test("range"), pytest.raises(ValueError, match="frame memory"):
+            controller.write_ddr(819 * 1310720 - 512, bytes(1024))
+
+        assert device.written == []
+
+    def test_numpy_integers_are_accepted(self, fake_usb):
+        """A numpy integer works as a slot number."""
+        (controller, device) = make_controller(fake_usb)
+
+        controller.display_slot(np.int64(5))
+
+        assert device.written[-1] == b"\x00\x32" + bytes(510)
+
+    def test_slot_range(self, fake_usb, subtests):
+        """Slots outside 0..818 raise, and so does a frame of the wrong shape."""
+        (controller, device) = make_controller(fake_usb)
+        frame = np.zeros((1024, 1272), dtype=np.uint8)
+
+        for slot in (-1, 819):
+            with subtests.test(f"write slot {slot}"), pytest.raises(ValueError, match="slot"):
+                controller.write_slot(slot, frame)
+
+        with subtests.test("read slot 819"), pytest.raises(ValueError, match="slot"):
+            controller.read_slot(819)
+
+        with subtests.test("display slot 819"), pytest.raises(ValueError, match="slot"):
+            controller.display_slot(819)
+
+        with subtests.test("shape"), pytest.raises(ValueError, match="shape"):
+            controller.write_slot(0, frame[:, :100])
+
+        assert device.written == []
+
+    def test_display_slot_order(self, fake_usb):
+        """The low address word is written to 0x110 before the high word to 0x112."""
+        (controller, device) = make_controller(fake_usb)
+
+        controller.display_slot(5)
+
+        assert [c.hex()[:12] for c in device.cdbs[-2:]] == ["c10200000110", "c10200000112"]
+        assert device.written == [b"\x00\x00" + bytes(510), b"\x00\x32" + bytes(510)]
+
+    def test_displayed_slot(self, fake_usb, subtests):
+        """The displayed slot follows reg 0x44, and is None when it is not slot-aligned."""
+        (controller, device) = make_controller(fake_usb)
+
+        with subtests.test("after display_slot"):
+            controller.display_slot(5)
+            assert controller.displayed_slot() == 5
+
+        with subtests.test("not aligned"):
+            device.regs[0x110] = 0x0100
+            assert controller.displayed_slot() is None
+
+        with subtests.test("beyond the last slot"):
+            (device.regs[0x110], device.regs[0x112]) = (0, 0x7FFF)
+            assert controller.displayed_slot() is None
+
+    @pytest.mark.parametrize(("word", "usb_mode"), [(0x10, True), (0x00, False), (0x1F, True)])
+    def test_is_usb_mode(self, fake_usb, word, usb_mode):
+        """Bit 4 of the word at 0x128 is set in USB mode and clear in DVI mode."""
+        (controller, device) = make_controller(fake_usb)
+        device.regs[0x128] = word
+
+        assert controller.is_usb_mode() is usb_mode
+
+    def test_read_sd_returns_block(self, fake_usb):
+        """An SD read returns one 512-byte sector."""
+        (controller, device) = make_controller(fake_usb)
+
+        assert controller.read_sd(0x5000) == device.sd[0x5000]

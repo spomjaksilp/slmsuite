@@ -3,12 +3,18 @@ Linux USB driver for the Hamamatsu LCOS-SLM X15213, without the vendor DLL.
 
 The controller is a USB mass-storage device (0661:5101) that accepts vendor SCSI commands over
 bulk-only transport. This module talks to it through ``pyusb``. It currently provides the
-transport layer, :class:`_BulkOnlyTransport`, which frames commands and recovers from errors.
+transport layer, :class:`_BulkOnlyTransport`, which frames commands and recovers from errors,
+and the protocol layer, :class:`_Controller`, which reads registers, frame memory and the SD card
+and switches the displayed slot. Its writes go to frame memory and to the two
+display-address register words, and no other write is exposed.
 """
 
+import operator
 import struct
 import threading
-from typing import NoReturn
+from typing import NamedTuple, NoReturn
+
+import numpy as np
 
 from slmsuite._logging import make_logger
 
@@ -35,6 +41,15 @@ COMMAND_TIMEOUT_MS = 2000
 STATUS_PASSED = 0
 STATUS_FAILED = 1
 TAG_MASK = 0xFFFFFFFF
+SPACE_VERSION = 1
+SPACE_REGISTER = 2
+SPACE_DDR = 4
+SPACE_SD = 5
+WRITABLE_WORDS = (0x110, 0x112)
+REG_DISPLAY_ADDRESS = 0x44
+WORD_GEOMETRY = 0x13C
+WORD_MODE = 0x128
+MODE_USB_BIT = 0x10
 
 
 def _cdb(op, space, addr=0, nblocks=1):
@@ -219,3 +234,214 @@ class _BulkOnlyTransport:
                     release()
                 except usb.core.USBError as error:
                     logger.warning("Failed to release the USB device: %s", error)
+
+
+class _Geometry(NamedTuple):
+    """Panel size and frame memory layout. Rows are padded to ``row_bytes`` in each slot."""
+
+    width: int
+    height: int
+    row_bytes: int
+    stride: int
+    slots: int
+
+
+GEOMETRY_792 = _Geometry(792, 600, 800, 480256, 2235)
+GEOMETRY_1272 = _Geometry(1272, 1024, 1280, 1310720, 819)
+
+
+class _Controller:
+    """
+    Register, frame memory and SD card access for the X15213 controller.
+
+    Writes are restricted to whole 512-byte blocks of frame memory and to the register words
+    that hold the displayed address (0x110 and 0x112). There is no method that writes the SD
+    card, MemCont or any other register.
+    """
+
+    def __init__(self, transport):
+        """
+        Wrap a transport.
+
+        Parameters
+        ----------
+        transport : _BulkOnlyTransport
+            Transport to a claimed device.
+        """
+        self._transport = transport
+        self._geometry = None
+        self._pad = None
+        self._pad_lock = threading.Lock()
+
+    def version(self):
+        """Read the firmware version block (512 bytes, as sent by the device)."""
+        return self._transport.command(_cdb(CDB_READ, SPACE_VERSION), data_in=BLOCK_SIZE)
+
+    def read_word(self, address):
+        """
+        Read the 16-bit register word at a byte address.
+
+        Parameters
+        ----------
+        address : int
+            Byte address of the word.
+
+        Returns
+        -------
+        int
+            The word, big-endian in the first two bytes of the reply.
+        """
+        cdb = _cdb(CDB_READ, SPACE_REGISTER, address)
+        return int.from_bytes(self._transport.command(cdb, data_in=BLOCK_SIZE)[:2], "big")
+
+    def write_word(self, address, value):
+        """
+        Write a 16-bit word to a display-address register.
+
+        Parameters
+        ----------
+        address : int
+            Byte address. Only 0x110 and 0x112 are accepted.
+        value : int
+            Value in 0..0xFFFF.
+
+        Raises
+        ------
+        ValueError
+            If the address is not allowed or the value is out of range. Nothing is sent.
+        """
+        (address, value) = (operator.index(address), operator.index(value))
+        if address not in WRITABLE_WORDS:
+            raise ValueError(f"Refusing to write register address 0x{address:X}.")
+        if not 0 <= value <= 0xFFFF:
+            raise ValueError(f"Register value {value} is outside 0..0xFFFF.")
+        self._transport.command(
+            _cdb(CDB_WRITE, SPACE_REGISTER, address),
+            data_out=value.to_bytes(2, "big") + bytes(BLOCK_SIZE - 2),
+        )
+
+    def read_register(self, register):
+        """Read the 32-bit register ``register``: ``W(r*4+2) << 16 | W(r*4)``."""
+        return self.read_word(register * 4 + 2) << 16 | self.read_word(register * 4)
+
+    def read_ddr(self, address, length):
+        """
+        Read frame memory in one command.
+
+        Parameters
+        ----------
+        address : int
+            Byte address.
+        length : int
+            Number of bytes, a multiple of 512.
+
+        Returns
+        -------
+        bytes
+            The data.
+        """
+        self._check_range(address, length)
+        cdb = _cdb(CDB_READ, SPACE_DDR, address, length // BLOCK_SIZE)
+        return self._transport.command(cdb, data_in=length)
+
+    def write_ddr(self, address, data):
+        """
+        Write frame memory in one command.
+
+        Parameters
+        ----------
+        address : int
+            Byte address.
+        data : bytes
+            The data, a multiple of 512 bytes long.
+        """
+        self._check_range(address, len(data))
+        cdb = _cdb(CDB_WRITE, SPACE_DDR, address, len(data) // BLOCK_SIZE)
+        self._transport.command(cdb, data_out=data)
+
+    def read_sd(self, sector):
+        """Read one 512-byte sector of the SD card."""
+        return self._transport.command(_cdb(CDB_READ, SPACE_SD, sector), data_in=BLOCK_SIZE)
+
+    def geometry(self):
+        """
+        Panel geometry, selected by the low word of register 0x4F and cached.
+
+        Returns
+        -------
+        _Geometry
+            792x600 if the word is 0, else 1272x1024.
+        """
+        if self._geometry is None:
+            self._geometry = GEOMETRY_792 if self.read_word(WORD_GEOMETRY) == 0 else GEOMETRY_1272
+        return self._geometry
+
+    def is_usb_mode(self):
+        """Whether the controller shows USB frame memory (True) or the DVI input (False)."""
+        return bool(self.read_word(WORD_MODE) & MODE_USB_BIT)
+
+    def _check_range(self, address, length):
+        """Raise ValueError unless a block-aligned transfer lies inside frame memory."""
+        if length <= 0 or length % BLOCK_SIZE:
+            raise ValueError(f"Invalid length {length}, expected a multiple of {BLOCK_SIZE}.")
+        geometry = self.geometry()
+        if address < 0 or address + length > geometry.slots * geometry.stride:
+            raise ValueError(f"Transfer of {length} bytes at {address} leaves frame memory.")
+
+    def _slot_address(self, slot):
+        """Byte address of a slot in frame memory."""
+        geometry = self.geometry()
+        slot = operator.index(slot)
+        if not 0 <= slot < geometry.slots:
+            raise ValueError(f"Invalid slot {slot}, expected 0..{geometry.slots - 1}.")
+        return slot * geometry.stride
+
+    def write_slot(self, slot, frame):
+        """
+        Write an 8-bit frame to a slot, padding each row with zeros.
+
+        Parameters
+        ----------
+        slot : int
+            Slot number.
+        frame : numpy.ndarray
+            ``uint8`` array of shape ``(height, width)``.
+        """
+        address = self._slot_address(slot)
+        geometry = self.geometry()
+        if frame.shape != (geometry.height, geometry.width):
+            raise ValueError(
+                f"Invalid shape {frame.shape}, expected {geometry.height, geometry.width}."
+            )
+        if frame.dtype != np.uint8:
+            raise ValueError(f"Invalid dtype {frame.dtype}, expected uint8.")
+        with self._pad_lock:
+            if self._pad is None:
+                self._pad = np.zeros(geometry.stride, dtype=np.uint8)
+            rows = self._pad[: geometry.height * geometry.row_bytes].reshape(geometry.height, -1)
+            rows[:, : geometry.width] = frame
+            # pyusb converts other buffer types element by element, which is slow
+            self.write_ddr(address, self._pad.tobytes())
+
+    def read_slot(self, slot):
+        """Read a slot as a ``uint8`` array of shape ``(height, width)``, without the padding."""
+        address = self._slot_address(slot)
+        geometry = self.geometry()
+        raw = self.read_ddr(address, geometry.stride)[: geometry.height * geometry.row_bytes]
+        rows = np.frombuffer(raw, dtype=np.uint8).reshape(geometry.height, geometry.row_bytes)
+        return rows[:, : geometry.width].copy()
+
+    def display_slot(self, slot):
+        """Display a slot by writing its word address, low word first, then high word."""
+        address = self._slot_address(slot) // 2
+        if self.geometry() is GEOMETRY_792:
+            logger.warning("Slot switching is untested on the 792x600 head.")
+        self.write_word(0x110, address & 0xFFFF)
+        self.write_word(0x112, address >> 16)
+
+    def displayed_slot(self):
+        """The displayed slot, or None if register 0x44 does not point at the start of a slot."""
+        (slot, remainder) = divmod(
+            self.read_register(REG_DISPLAY_ADDRESS) * 2, self.geometry().stride
+        )
+        return None if remainder or slot >= self.geometry().slots else slot
