@@ -83,7 +83,7 @@ class Hamamatsu(SLM):
     backend : str
         ``"dll"`` or ``"usb"``.
     buffer_slots : tuple of int
-        The frame memory slots that :meth:`set_phase` alternates between.
+        The frame memory slots that :meth:`set_phase` cycles through.
     """
 
     def __init__(
@@ -134,8 +134,8 @@ class Hamamatsu(SLM):
             ``"dll"`` or ``"usb"``. If ``None``, ``"dll"`` on Windows and ``"usb"`` on other
             platforms. There is no fallback from one backend to the other.
         buffer_slots : tuple of int
-            At least two distinct frame memory slots that :meth:`set_phase` alternates between.
-            Defaults to slots 0 and 1.
+            One or more distinct frame memory slots that :meth:`set_phase` cycles through, in
+            order. Defaults to slots 0 and 1. ``(0,)`` writes and displays slot 0 every time.
         device : (int, int) OR None
             ``"usb"`` backend only. Choose the device at this USB ``(bus, address)``, as listed
             by :meth:`info`.
@@ -183,11 +183,13 @@ class Hamamatsu(SLM):
                     f"Invalid resolution {tuple(resolution)}, the device is {(width, height)}."
                 )
             self.buffer_slots = tuple(operator.index(slot) for slot in buffer_slots)
-            if len(set(self.buffer_slots)) < 2 or not all(
-                0 <= slot < self._driver.slots for slot in self.buffer_slots
+            if (
+                not self.buffer_slots
+                or len(set(self.buffer_slots)) < len(self.buffer_slots)
+                or not all(0 <= slot < self._driver.slots for slot in self.buffer_slots)
             ):
                 raise ValueError(
-                    f"Invalid buffer_slots {self.buffer_slots}, expected at least two distinct "
+                    f"Invalid buffer_slots {self.buffer_slots}, expected one or more distinct "
                     f"slots in 0..{self._driver.slots - 1}."
                 )
             # Use the superclass to construct the other variables.
@@ -216,14 +218,19 @@ class Hamamatsu(SLM):
             Integer data to display on the SLM. See :meth:`.SLM._set_phase_hw`.
         slot_number : int OR None
             Frame memory slot to write and display. This can be passed as a ``**kwargs``
-            argument to :meth:`set_phase()`. By default, the first of :attr:`buffer_slots`
-            that is not displayed is written, which avoids tearing. If a slot is given and it
+            argument to :meth:`set_phase()`. By default, the buffer slot after the displayed
+            one is written, wrapping around, or the first buffer slot if the displayed slot is
+            not a buffer slot. With more than one buffer slot this avoids tearing. If a slot is given and it
             is the displayed one, the panel can show a partly updated frame during the write.
         """
         driver = self._get_driver()
         if slot_number is None:
             displayed = driver.displayed_slot()
-            slot_number = next(slot for slot in self.buffer_slots if slot != displayed)
+            slots = self.buffer_slots
+            if displayed in slots:
+                slot_number = slots[(slots.index(displayed) + 1) % len(slots)]
+            else:
+                slot_number = slots[0]
         else:
             slot_number = self._check_slot(driver, slot_number)
         self._write_frame(slot_number, as_numpy(display))  # The driver needs host memory.
@@ -409,9 +416,8 @@ class Hamamatsu(SLM):
 
         Returns
         -------
-        led_status : list of int OR int
-            On the ``"dll"`` backend, a list of 10 integers representing the LED status.
-            On the ``"usb"`` backend, the raw 16-bit register word.
+        int
+            The LED status. On the ``"usb"`` backend this is the raw 16-bit register word.
         """
         return self._get_driver().led_status()
 
@@ -422,12 +428,7 @@ class Hamamatsu(SLM):
         Returns
         -------
         int
-            The raw 16-bit register word. Only the ``"usb"`` backend supports this.
-
-        Raises
-        ------
-        NotImplementedError
-            On the ``"dll"`` backend.
+            The IO status. On the ``"usb"`` backend this is the raw 16-bit register word.
         """
         return self._get_driver().io_status()
 

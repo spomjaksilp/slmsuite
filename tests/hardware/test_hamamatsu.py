@@ -79,6 +79,8 @@ class FakeDLL:
         self.calls = []
         self.memory = {}
         self.displayed = None
+        self.led = 257
+        self.io = 3
         for name, impl in {
             "Open_Dev": self._open_dev,
             "Close_Dev": lambda ids, size: None,
@@ -92,6 +94,7 @@ class FakeDLL:
             "Check_FMem_Slot": self._check_fmem_slot,
             "Check_Temp": self._check_temp,
             "Check_LED": self._check_led,
+            "Check_IO": self._check_io,
         }.items():
             setattr(self, name, FakeFunction(self, name, impl))
 
@@ -133,6 +136,10 @@ class FakeDLL:
     def _check_led(self, board_id, status):
         for i in range(len(status)):
             status[i] = i
+        status[0] = self.led
+
+    def _check_io(self, board_id, status):
+        status.value = self.io
 
 
 @pytest.fixture
@@ -202,11 +209,22 @@ class TestDLLDriverInterface:
 
         assert np.array_equal(driver.read_display(), frame)
 
-    def test_dll_io_status_is_not_implemented_yet(self, dll):
+    def test_dll_io_status(self, dll):
         driver = _HamamatsuDLLDriver()
         driver.open()
 
-        with pytest.raises(NotImplementedError, match="io_status"):
+        status = driver.io_status()
+
+        assert (status, type(status)) == (3, int)
+        assert dll.args("Check_IO") == [(BOARD_ID, POINTER)]
+        assert dll.Check_IO.argtypes == [c_uint8, ctypes.POINTER(c_uint32)]
+
+    def test_dll_io_status_failure_raises(self, dll):
+        driver = _HamamatsuDLLDriver()
+        driver.open()
+        dll.failing.add("Check_IO")
+
+        with pytest.raises(RuntimeError, match="Could not check Hamamatsu IO status"):
             driver.io_status()
 
     def test_dll_list_devices_is_usb_only(self):
@@ -463,10 +481,13 @@ class TestHamamatsuDLL:
         with pytest.raises(RuntimeError, match="Could not check Hamamatsu temperature"):
             slm.get_temperature()
 
-    def test_get_led_status_returns_list_of_ten(self, dll):
+    def test_dll_led_status(self, dll):
         slm = Hamamatsu(backend="dll")
 
-        assert slm.get_led_status() == list(range(10))
+        status = slm.get_led_status()
+
+        assert (status, type(status)) == (257, int)
+        assert dll.Check_LED.argtypes == [c_uint8, c_uint32 * 10]
 
     def test_get_led_status_failure_raises(self, dll):
         slm = Hamamatsu(backend="dll")
@@ -572,15 +593,41 @@ class TestHamamatsuBackends:
         assert dll.memory[5] == frame.tobytes()
         assert dll.displayed == 0
 
-    @pytest.mark.parametrize("slot", [0, 1, 2000])
-    def test_dll_preload_refuses_slots(self, dll, slot):
-        slm = Hamamatsu(backend="dll")
+    @pytest.mark.parametrize("slot", [0, 1, 2, 2000])
+    def test_preload_refuses_slots(self, dll, slot):
+        slm = Hamamatsu(backend="dll", buffer_slots=(0, 1, 2))
         dll.calls.clear()
 
         with pytest.raises(ValueError, match="slot"):
             slm.preload(_pattern(), slot)
 
         assert dll.calls == []
+
+    @pytest.mark.parametrize(
+        ("buffer_slots", "displayed", "expected"),
+        [
+            ((0,), 0, [0, 0, 0]),
+            ((0, 1, 2), 0, [1, 2, 0, 1]),
+            ((0, 1, 2), 5, [0, 1, 2, 0]),
+        ],
+    )
+    def test_buffer_rotation(self, dll, buffer_slots, displayed, expected):
+        slm = Hamamatsu(backend="dll", buffer_slots=buffer_slots)
+        slm.set_phase(_pattern(), slot_number=displayed)
+        dll.calls.clear()
+
+        for _ in expected:
+            slm.set_phase(_pattern())
+
+        assert [args[-1] for args in dll.args("Write_FMemArray")] == expected
+        assert [args[-1] for args in dll.args("Change_DispSlot")] == expected
+
+    @pytest.mark.parametrize("buffer_slots", [(), (2, 2), (0, 819), (-1, 0)])
+    def test_bad_buffer_slots_raise(self, dll, buffer_slots):
+        with pytest.raises(ValueError, match="buffer_slots"):
+            Hamamatsu(backend="dll", buffer_slots=buffer_slots)
+
+        assert "Write_FMemArray" not in dll.names()
 
     @pytest.mark.parametrize("slot", [-1, 819])
     def test_dll_explicit_slot_out_of_range_raises(self, dll, slot):

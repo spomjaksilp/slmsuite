@@ -794,9 +794,9 @@ class TestHamamatsuUSB:
         assert excinfo.value is not None
         assert fake_usb.released == [("release", 0), ("dispose",)]
 
-    @pytest.mark.parametrize("buffer_slots", [(0,), (2, 2), (0, 819), (-1, 0)])
+    @pytest.mark.parametrize("buffer_slots", [(), (2, 2), (0, 819), (-1, 0)])
     def test_bad_buffer_slots_release(self, open_slm, fake_usb, buffer_slots):
-        """Fewer than two distinct slots, or slots outside frame memory, raise ValueError."""
+        """No slots, duplicates, or slots outside frame memory raise ValueError."""
         with pytest.raises(ValueError, match="buffer_slots") as excinfo:
             open_slm(buffer_slots=buffer_slots)
 
@@ -828,6 +828,26 @@ class TestHamamatsuUSB:
 
         with subtests.test("the other slot still holds the previous frame"):
             assert np.array_equal(slm._driver.read_slot(0), frames[0])
+
+    @pytest.mark.parametrize(
+        ("buffer_slots", "displayed", "expected"),
+        [
+            ((0,), 0, [0, 0, 0]),
+            ((0, 1, 2), 0, [1, 2, 0, 1]),
+            ((0, 1, 2), 5, [0, 1, 2, 0]),
+        ],
+    )
+    def test_buffer_rotation(self, open_slm, buffer_slots, displayed, expected):
+        """Default writes go to the buffer slot after the displayed one, wrapping."""
+        (slm, device) = open_slm(buffer_slots=buffer_slots)
+        slm.set_phase(random_frame(0), slot_number=displayed)
+        start = len(device.cdbs)
+
+        for seed in expected:
+            slm.set_phase(random_frame(seed))
+
+        assert ddr_write_slots(device, start) == expected
+        assert slm._driver.displayed_slot() == expected[-1]
 
     def test_custom_buffer_slots(self, open_slm):
         """The default writes alternate between the requested slots."""
@@ -935,10 +955,10 @@ class TestHamamatsuUSB:
 
         assert np.array_equal(slm._driver.read_slot(5), frame)
 
-    @pytest.mark.parametrize("slot", [0, 1, 819, -1])
+    @pytest.mark.parametrize("slot", [0, 1, 2, 819, -1])
     def test_preload_refuses_slots(self, open_slm, slot):
         """Buffer slots and slots outside frame memory raise ValueError before any traffic."""
-        (slm, device) = open_slm()
+        (slm, device) = open_slm(buffer_slots=(0, 1, 2))
         start = len(device.cdbs)
 
         with pytest.raises(ValueError, match="slot"):

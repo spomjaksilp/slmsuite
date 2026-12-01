@@ -359,14 +359,16 @@ class _HamamatsuDLLDriver:
             raise RuntimeError(f"Could not check Hamamatsu temperature (error={v}).")
         return (head_temperature.value, controller_temperature.value)
 
-    def led_status(self) -> list[int]:
+    def led_status(self) -> int:
         """
         Read the LED lighting status.
 
+        The DLL fills one value, but is given a buffer of 10 integers for ABI safety.
+
         Returns
         -------
-        list of int
-            The 10 LED status integers.
+        int
+            The LED status, element 0 of the buffer.
 
         Raises
         ------
@@ -379,18 +381,29 @@ class _HamamatsuDLLDriver:
         v = check_led(self.board_id, led_status)
         if v != 1:
             raise RuntimeError(f"Could not check Hamamatsu LED status (error={v}).")
-        return list(led_status)
+        return int(led_status[0])
 
     def io_status(self) -> int:
         """
-        Read the IO status. Not available on the DLL backend yet.
+        Read the IO status.
+
+        Returns
+        -------
+        int
+            The IO status.
 
         Raises
         ------
-        NotImplementedError
-            Always.
+        RuntimeError
+            If the DLL call fails.
         """
-        raise NotImplementedError("io_status is not implemented for the Hamamatsu DLL backend.")
+        check_io = self._lib.Check_IO
+        io_status = c_uint32(0)
+        check_io.argtypes = [c_uint8, POINTER(c_uint32)]
+        v = check_io(self.board_id, byref(io_status))
+        if v != 1:
+            raise RuntimeError(f"Could not check Hamamatsu IO status (error={v}).")
+        return int(io_status.value)
 
     @staticmethod
     def list_devices(verbose: bool = True) -> list[tuple[int, int, str | None]]:
