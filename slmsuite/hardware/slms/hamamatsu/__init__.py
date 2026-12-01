@@ -52,16 +52,26 @@ from slmsuite.misc.xp import as_numpy
 
 logger = make_logger(__name__)
 
+
+def _dll_search_dirs() -> list[str]:
+    """
+    Directories searched for the vendor DLLs: the working directory, the parent
+    ``slms/`` directory (where installs from before this was a package keep the
+    DLLs), and this package directory.
+    """
+    package_dir = os.path.dirname(os.path.abspath(__file__))
+    return [os.getcwd(), os.path.dirname(package_dir), package_dir]
+
+
 try:
     _libname = "hpkSLMdaLV.dll"
 
     if hasattr(os, "add_dll_directory"):  # python >= 3.8
-        os.add_dll_directory(os.getcwd())
-        os.add_dll_directory(os.path.dirname(os.path.abspath(__file__)))
+        for _dir in _dll_search_dirs():
+            os.add_dll_directory(_dir)
         Lcoslib = ctypes.WinDLL(_libname)
     else:  # python < 3.8
-        _libpath = os.path.dirname(os.path.abspath(__file__))
-        os.environ["PATH"] = _libpath + os.pathsep + os.environ["PATH"]
+        os.environ["PATH"] = os.pathsep.join([*_dll_search_dirs(), os.environ["PATH"]])
         Lcoslib = ctypes.windll.LoadLibrary(_libname)
 except Exception as e:
     warnings.warn(
