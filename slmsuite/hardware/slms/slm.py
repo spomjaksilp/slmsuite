@@ -1123,6 +1123,49 @@ class SLM(_Common, ABC):
         # Start a counter here for the settle time blocking.
         t0 = time.perf_counter()
 
+        # Parse phase and fill self.phase and self.display.
+        self._set_phase_sw(phase, phase_correct)
+
+        # Write!
+        self._set_phase_hw(self.display, **kwargs)
+
+        # For accurate settle, reset the time to be after the data has actually been sent to the SLM.
+        t0 = time.perf_counter()
+
+        # Maybe some of that time will be spent rendering the data in the viewer...
+        if self.viewer is not None:
+            self.viewer.render(self._viewer_frame)
+
+        # Optional delay.
+        if settle is None:
+            settle = self.settle
+        if block and settle:
+            if isinstance(settle, (bool, np.bool_)):
+                settle = self.settle_time_s
+            time_elapsed = time.perf_counter() - t0
+            time_remaining = float(settle) - time_elapsed
+            if time_remaining > 0:
+                time.sleep(time_remaining)
+
+        return self.display
+
+    def _set_phase_sw(self, phase, phase_correct=None):
+        """
+        The software half of :meth:`set_phase`: convert ``phase`` into :attr:`phase` and
+        :attr:`display` without touching the hardware.
+
+        Parameters
+        ----------
+        phase : numpy.ndarray OR cupy.ndarray OR None
+            See :meth:`set_phase`.
+        phase_correct : bool OR None
+            See :meth:`set_phase`.
+
+        Returns
+        -------
+        numpy.ndarray OR cupy.ndarray
+            :attr:`display`, the integer data that :meth:`set_phase` sends to the SLM.
+        """
         # Parse phase.
         if hasattr(phase, "get_phase"):
             # If we passed a hologram, grab the phase from there.
@@ -1183,27 +1226,6 @@ class SLM(_Common, ABC):
             # Pass the data to self.display.
             # Turn the floats in phase space to integer data for the SLM.
             self.display = self._format_phase_hw(self.phase)
-
-        # Write!
-        self._set_phase_hw(self.display, **kwargs)
-
-        # For accurate settle, reset the time to be after the data has actually been sent to the SLM.
-        t0 = time.perf_counter()
-
-        # Maybe some of that time will be spent rendering the data in the viewer...
-        if self.viewer is not None:
-            self.viewer.render(self._viewer_frame)
-
-        # Optional delay.
-        if settle is None:
-            settle = self.settle
-        if block and settle:
-            if isinstance(settle, (bool, np.bool_)):
-                settle = self.settle_time_s
-            time_elapsed = time.perf_counter() - t0
-            time_remaining = float(settle) - time_elapsed
-            if time_remaining > 0:
-                time.sleep(time_remaining)
 
         return self.display
 
