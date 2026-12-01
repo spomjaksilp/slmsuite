@@ -22,6 +22,7 @@ from typing import NamedTuple, NoReturn
 import numpy as np
 
 from slmsuite._logging import make_logger
+from slmsuite.hardware.slms.hamamatsu._serial import serials_match
 
 try:
     import usb.core
@@ -574,11 +575,6 @@ def _probe_serial(device):
         transport.close()
 
 
-def _serials_match(requested, found):
-    """Whether either serial number contains the other, like :class:`.Hamamatsu`."""
-    return bool(found) and (requested in found or found in requested)
-
-
 def _describe(devices, serials):
     """List devices and serial numbers for an error message."""
     return "; ".join(
@@ -635,7 +631,7 @@ def _open_device(serial_number=None, device=None):
     matches = [
         dev
         for (dev, serial) in zip(devices, serials, strict=True)
-        if _serials_match(serial_number, serial)
+        if serial and serials_match(serial_number, serial)
     ]
     if len(matches) != 1:
         problem = "Could not find" if not matches else "Found several matches for"
@@ -664,6 +660,7 @@ class _HamamatsuUSBDriver:
         self._requested = (serial_number, device)
         self._open = False
         self.serial_number = None
+        self.board_id = None
         self.resolution = None
         self.slots = None
         self._transport = None

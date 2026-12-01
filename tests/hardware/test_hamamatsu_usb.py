@@ -733,7 +733,7 @@ def ddr_write_slots(device, start=0):
     return [addr // 1310720 for (op, space, addr, *_rest) in cdbs if (op, space) == (0xC1, 4)]
 
 
-class TestHamamatsuUSB:
+class TestHamamatsuUSBBackend:
     """The SLM class: opening, double buffering, slot control and closing, on a fake unit."""
 
     @pytest.fixture(autouse=True)
@@ -1548,7 +1548,7 @@ def median_ms(function):
 
 
 @hardware
-class TestHamamatsuUSBHardware:
+class TestHamamatsuUSBBackendHardware:
     """
     Acceptance checks on the attached X15213, enabled by ``SLMSUITE_TEST_HAMAMATSU_USB``.
 

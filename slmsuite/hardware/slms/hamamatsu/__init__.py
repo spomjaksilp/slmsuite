@@ -152,6 +152,15 @@ logger = make_logger(__name__)
 _BACKENDS = ("dll", "usb")
 
 
+def _resolve_backend(backend):
+    """Return the validated backend name, defaulting to the platform's backend."""
+    if backend is None:
+        backend = "dll" if sys.platform == "win32" else "usb"
+    if backend not in _BACKENDS:
+        raise ValueError(f"Unknown backend {backend!r}. Choose 'dll' or 'usb'.")
+    return backend
+
+
 class Hamamatsu(SLM):
     r"""
     Initializes an instance of a Hamamatsu SLM.
@@ -165,17 +174,10 @@ class Hamamatsu(SLM):
     slot. See :mod:`slmsuite.hardware.slms.hamamatsu` for the Linux setup and the frame memory.
 
     :meth:`preload` writes a frame to any slot outside :attr:`buffer_slots` without showing it,
-    and :meth:`set_slot_number` then shows it. The instance keeps the 8-bit frame of every slot
-    that it wrote, about 1.3 MB per slot (up to about 1.07 GB for all 819 slots of the
-    1272x1024 head), until :meth:`close`. The cache is trusted until then: it goes stale if
-    anything else writes a slot, such as the vendor software, another process or a second
-    instance.
-
-    Caution
-    ~~~~~~~
-    Writing the displayed slot in place, which ``slot_number`` does when it names the slot that
-    is shown and which a single buffer slot always does, lets the panel show a partly updated
-    frame (tearing) for the duration of the write of about 40 ms on the USB backend.
+    and :meth:`set_slot_number` then shows it. The instance caches the frames of the slots that
+    it wrote, and the cache can go stale. Writing the displayed slot in place, which a single
+    buffer slot always does, can tear the displayed frame. Both are described in the "Frame
+    memory" section of :mod:`slmsuite.hardware.slms.hamamatsu`.
 
     Attributes
     ----------
@@ -271,10 +273,7 @@ class Hamamatsu(SLM):
             or a missing libusb. See the Linux setup in
             :mod:`slmsuite.hardware.slms.hamamatsu`.
         """
-        if backend is None:
-            backend = "dll" if sys.platform == "win32" else "usb"
-        if backend not in _BACKENDS:
-            raise ValueError(f"Unknown backend {backend!r}. Choose 'dll' or 'usb'.")
+        backend = _resolve_backend(backend)
         if device is not None and backend != "usb":
             raise ValueError("device is only supported by the 'usb' backend.")
         if verbose is not None:
@@ -294,7 +293,7 @@ class Hamamatsu(SLM):
         self._driver.open()
         try:
             self.serial_number = self._driver.serial_number
-            self.board_id = getattr(self._driver, "board_id", None)
+            self.board_id = self._driver.board_id
             (width, height) = self._driver.resolution
             if resolution is not None and tuple(resolution) != (width, height):
                 raise ValueError(
@@ -448,9 +447,7 @@ class Hamamatsu(SLM):
         :attr:`display` stay unchanged and no longer describe the display. On the ``"usb"``
         backend, a failed readback raises. A frame of an
         earlier session is therefore shown correctly, as long as the device has not lost power.
-        The cache is trusted until :meth:`close`, so the displayed frame and :attr:`display` are
-        wrong if anything else wrote the slot since, such as the vendor software, another
-        process or a second instance.
+        The cache can go stale; see "Frame memory" in :mod:`slmsuite.hardware.slms.hamamatsu`.
 
         Parameters
         ----------
@@ -586,9 +583,6 @@ class Hamamatsu(SLM):
         RuntimeError
             If libusb is missing.
         """
-        if backend is None:
-            backend = "dll" if sys.platform == "win32" else "usb"
-        if backend not in _BACKENDS:
-            raise ValueError(f"Unknown backend {backend!r}. Choose 'dll' or 'usb'.")
+        backend = _resolve_backend(backend)
         driver_class = _HamamatsuDLLDriver if backend == "dll" else _HamamatsuUSBDriver
         return driver_class.list_devices(verbose)

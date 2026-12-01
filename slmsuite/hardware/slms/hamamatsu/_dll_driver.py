@@ -24,6 +24,7 @@ from ctypes import (
 import numpy as np
 
 from slmsuite._logging import make_logger
+from slmsuite.hardware.slms.hamamatsu._serial import serials_match
 
 logger = make_logger(__name__)
 
@@ -144,9 +145,7 @@ class _HamamatsuDLLDriver:
         logger.debug("Looking for %s...", "SLM" if serial_number is None else repr(serial_number))
         try:
             self.serial_number = self._check_headserial()
-            if serial_number is not None and not (
-                serial_number in self.serial_number or self.serial_number in serial_number
-            ):
+            if serial_number is not None and not serials_match(serial_number, self.serial_number):
                 raise RuntimeError(
                     f"Could not find '{serial_number}'. Found '{self.serial_number}'."
                 )
