@@ -64,7 +64,7 @@ def _load_library():
         return ctypes.WinDLL(_LIBRARY_NAME)
     except Exception as e:
         raise ImportError(
-            "Hamamatsu DLLs not found. Both must be in the working directory, next to "
+            "Hamamatsu DLLs not found. Both must be in the working directory, in "
             "slmsuite's slms directory, in the slmsuite hamamatsu package directory, or "
             "in the python.exe directory:\n"
             "  - hpkSLMdaLV.dll\n  - hpkSLMda.dll\n"
