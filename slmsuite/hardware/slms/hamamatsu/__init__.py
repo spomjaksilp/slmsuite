@@ -5,34 +5,134 @@ project information onto the appropriate screen using
 :class:`~slmsuite.hardware.slms.screenmirrored.ScreenMirrored`.
 Tested with Hamamatsu LCOS-SLM X15213.
 
-Note
-~~~~
-:class:`.Hamamatsu` has two backends. ``backend="dll"`` uses the vendor DLLs and is the default on
-Windows. ``backend="usb"`` talks to the controller over USB with ``pyusb``, needs no DLLs, and is
-the default on other platforms.
+.. note::
+    :class:`.Hamamatsu` has two backends. ``backend="dll"`` uses the vendor DLLs and is the
+    default on Windows. ``backend="usb"`` talks to the controller over USB with ``pyusb``, needs
+    no DLLs, and is the default on other platforms.
 
-Important
-~~~~~~~~~
-The ``"dll"`` backend requires dynamically linked libraries from Hamamatsu to be present in the
-runtime directory:
+.. important::
+    The ``"dll"`` backend requires dynamically linked libraries from Hamamatsu to be present in
+    the runtime directory:
 
-- hpkSLMdaLV.dll
-- hpkSLMda.dll
+    - hpkSLMdaLV.dll
+    - hpkSLMda.dll
 
-These two files must be in the same directory. The DLL is loaded on first use (when a
-:class:`.Hamamatsu` is constructed), not when this module is imported. It is looked up
-in the working directory, next to slmsuite's ``slms`` directory, and in this package
-directory. On Windows, ctypes also searches the directory of ``python.exe``; ``PATH``
-is not searched. A missing DLL raises :class:`ImportError`.
+    These two files must be in the same directory. The DLL is loaded on first use (when a
+    :class:`.Hamamatsu` is constructed), not when this module is imported. It is looked up in
+    the working directory, in slmsuite's ``slms`` directory, and in this package directory. On
+    Windows, ctypes also searches the directory of ``python.exe``; ``PATH`` is not searched. A
+    missing DLL raises :class:`ImportError`.
 
-Note
-~~~~
-Hamamatsu provides base wavefront correction accounting for the curvature of the SLM surface.
-Consider loading these files via :meth:`.SLM.load_vendor_phase_correction()`
+.. note::
+    Hamamatsu provides base wavefront correction accounting for the curvature of the SLM
+    surface. Consider loading these files via :meth:`.SLM.load_vendor_phase_correction()`
 
-Note
-~~~~
-Reading/writing data to a microSD card is currently unsupported.
+.. note::
+    Reading/writing data to a microSD card is currently unsupported.
+
+Frame memory
+~~~~~~~~~~~~
+The controller keeps frames in numbered slots of volatile frame memory (819 slots for the
+1272x1024 head, 2235 for 792x600) and shows one of them. The memory is lost at power-off, and a
+slot that nothing has written since power-on holds arbitrary data.
+
+By default, :meth:`~.Hamamatsu.set_phase` writes the buffer slot after the displayed one,
+wrapping around, and then switches the display to it. If the displayed slot is not in
+:attr:`~.Hamamatsu.buffer_slots`, the first buffer slot is written. The default
+``buffer_slots=(0, 1)`` is a double buffer, ``range(n)`` writes the slots in turn, and ``(0,)``
+rewrites slot 0 in place. In-place writes can tear (see below). Passing ``slot_number`` to
+:meth:`~.Hamamatsu.set_phase` writes and displays that slot instead.
+
+:meth:`~.Hamamatsu.preload` writes a frame to a slot outside :attr:`~.Hamamatsu.buffer_slots`
+without displaying it. :meth:`~.Hamamatsu.set_slot_number` then shows it without a new write:
+
+.. code-block:: python
+
+    slm = Hamamatsu()
+    slm.preload(phase_a, slot_number=2)
+    slm.preload(phase_b, slot_number=3)
+    slm.set_slot_number(2)    # Switch the display, no data transfer.
+    slm.set_slot_number(3)
+
+The instance caches the 8-bit frame of every slot that it wrote, about 1.3 MB per slot and up to
+about 1.07 GB for all 819 slots of the 1272x1024 head, until :meth:`~.Hamamatsu.close`. A slot
+that the instance did not write is read back once and then cached. On the DLL backend, a failed
+readback logs a warning and switches the display without caching (see
+:meth:`~.Hamamatsu.set_slot_number`). The cache is trusted until the
+instance is closed, so :attr:`~.Hamamatsu.display` and :attr:`~.Hamamatsu.phase` are wrong after
+:meth:`~.Hamamatsu.set_slot_number` if anything else wrote the slot since, such as the vendor
+software, another process or a second instance.
+
+Writing the displayed slot, which an explicit ``slot_number`` that names the displayed slot or
+``buffer_slots=(0,)`` does, lets the panel show a partly updated frame (tearing) for the
+duration of the write, about 40 ms on the USB backend.
+
+Linux setup
+~~~~~~~~~~~
+The ``"usb"`` backend needs ``libusb-1.0`` (a system package) and ``pyusb``. ``pyusb`` is part
+of the ``slms`` extra:
+
+.. code-block:: console
+
+    pip install -e ".[slms]"
+
+Or install ``pyusb`` alone with ``pip install pyusb``.
+
+The SLM must be in USB (trigger) mode. Switch modes with Hamamatsu's Windows software. The
+``"usb"`` backend refuses to open an SLM in DVI mode. Use :class:`.ScreenMirrored` for DVI.
+
+The kernel binds the controller to ``usb-storage`` or ``uas`` by default, which blocks access
+from user space. Tell ``usb-storage`` to ignore the device (quirk flag ``i``) in
+``/etc/modprobe.d/hamamatsu-slm.conf``:
+
+.. code-block:: text
+
+    options usb-storage quirks=0661:5101:i
+
+``quirks`` is a single comma-separated list, so merge this entry with any existing ones. If
+``usb-storage`` is built into the kernel, add ``usb-storage.quirks=0661:5101:i`` to the kernel
+command line instead. ``modprobe`` options are read only when the module loads. To apply the
+change, reload the module and replug the SLM USB cable:
+
+.. code-block:: console
+
+    sudo modprobe -r uas usb_storage && sudo modprobe usb_storage
+
+Alternatively, set the option on the loaded module, then replug the cable. This write replaces
+the whole list, so include any existing entries:
+
+.. code-block:: console
+
+    echo 0661:5101:i | sudo tee /sys/module/usb_storage/parameters/quirks
+
+To open the device without root, add a udev rule such as
+``/etc/udev/rules.d/99-hamamatsu-slm.rules``. Use any group, add your user to it, and log in
+again:
+
+.. code-block:: text
+
+    SUBSYSTEM=="usb", ATTR{idVendor}=="0661", ATTR{idProduct}=="5101", MODE="0660", GROUP="plugdev"
+
+.. code-block:: console
+
+    sudo udevadm control --reload && sudo udevadm trigger
+
+Safety
+~~~~~~
+The ``"usb"`` backend never writes the controller's SD card, never reboots the controller,
+never changes the mode, and never touches the fan. It writes only frame memory and the two
+display-address register words.
+
+The ``"dll"`` backend follows the vendor library. If the device is in DVI mode, it switches the
+device to USB/Trigger mode and reboots it.
+
+Testing
+~~~~~~~
+Tests against a real controller are skipped unless enabled:
+
+.. code-block:: console
+
+    SLMSUITE_TEST_HAMAMATSU_USB=1 pytest tests/hardware/test_hamamatsu_usb.py
 """
 
 import operator
@@ -57,10 +157,12 @@ class Hamamatsu(SLM):
     Initializes an instance of a Hamamatsu SLM.
 
     The controller keeps several frames in its frame memory ("slots") and shows one of them.
-    By default, :meth:`set_phase` alternates between the two :attr:`buffer_slots`: it writes the
-    buffer slot that is not displayed, then switches to it, so the panel never shows a
-    half-written frame. Passing ``slot_number`` to :meth:`set_phase` instead writes and displays
-    that slot.
+    The frame memory is volatile, and a slot that nothing has written since power-on holds
+    arbitrary data. By default, :meth:`set_phase` writes the buffer slot after the displayed one
+    (wrapping around, or the first buffer slot if the displayed slot is not a buffer slot), then
+    switches to it, so the panel does not show a half-written frame if there are at least two
+    buffer slots. Passing ``slot_number`` to :meth:`set_phase` instead writes and displays that
+    slot. See :mod:`slmsuite.hardware.slms.hamamatsu` for the Linux setup and the frame memory.
 
     :meth:`preload` writes a frame to any slot outside :attr:`buffer_slots` without showing it,
     and :meth:`set_slot_number` then shows it. The instance keeps the 8-bit frame of every slot
@@ -72,18 +174,21 @@ class Hamamatsu(SLM):
     Caution
     ~~~~~~~
     Writing the displayed slot in place, which ``slot_number`` does when it names the slot that
-    is shown, lets the panel show a partly updated frame (tearing) for the duration of the write
-    of about 40 ms on the USB backend.
+    is shown and which a single buffer slot always does, lets the panel show a partly updated
+    frame (tearing) for the duration of the write of about 40 ms on the USB backend.
 
     Attributes
     ----------
     serial_number : str OR None
         Serial number of the connected device. ``None`` on the USB backend if the controller's
         SD card is not ready.
+    board_id : int OR None
+        Board ID of the controller on the ``"dll"`` backend, as the vendor library numbers it.
+        ``None`` on the ``"usb"`` backend.
     backend : str
         ``"dll"`` or ``"usb"``.
     buffer_slots : tuple of int
-        The frame memory slots that :meth:`set_phase` cycles through.
+        The frame memory slots that :meth:`set_phase` writes by default, in rotation.
     """
 
     def __init__(
@@ -117,7 +222,10 @@ class Hamamatsu(SLM):
             Serial number of the connected device. A device matches if its serial number
             contains this string or is contained in it. If ``None``, the first connected
             device is used on the ``"dll"`` backend. The ``"usb"`` backend requires a serial
-            number or ``device`` if several devices are attached.
+            number or ``device`` if several devices are attached. To read the serial numbers,
+            the ``"usb"`` backend opens each candidate briefly. A device whose serial number
+            cannot be read (another process holds it, or its SD card is not ready) never
+            matches a ``serial_number``, but it can be chosen with ``device``.
         wav_um : float
             Wavelength of operation in microns. Defaults to 1 um.
         resolution : (int, int) OR None
@@ -134,8 +242,11 @@ class Hamamatsu(SLM):
             ``"dll"`` or ``"usb"``. If ``None``, ``"dll"`` on Windows and ``"usb"`` on other
             platforms. There is no fallback from one backend to the other.
         buffer_slots : tuple of int
-            One or more distinct frame memory slots that :meth:`set_phase` cycles through, in
-            order. Defaults to slots 0 and 1. ``(0,)`` writes and displays slot 0 every time.
+            One or more distinct frame memory slots that :meth:`set_phase` writes by default.
+            It writes the buffer slot after the displayed one, wrapping around, or the first
+            buffer slot if the displayed slot is not in this tuple. ``(0, 1)`` (the default) is a
+            double buffer, ``range(n)`` writes ``n`` slots in turn, and ``(0,)`` rewrites slot 0
+            in place, which can tear (see :class:`.Hamamatsu`).
         device : (int, int) OR None
             ``"usb"`` backend only. Choose the device at this USB ``(bus, address)``, as listed
             by :meth:`info`.
@@ -146,12 +257,19 @@ class Hamamatsu(SLM):
         Raises
         ------
         ValueError
-            If ``backend`` is unknown, ``device`` is given with ``"dll"``, or ``resolution`` or
-            ``buffer_slots`` do not fit the device.
+            If ``backend`` is unknown, ``device`` is given with ``"dll"``, ``resolution``
+            contradicts the device, or ``buffer_slots`` is empty, has duplicates or has a slot
+            outside the frame memory.
         ImportError
             If the DLLs (``"dll"``) or pyusb (``"usb"``) are not available.
         RuntimeError
-            If the device cannot be found or opened.
+            If no device is found, ``serial_number`` or ``device`` matches no device or
+            several (the ``"usb"`` message lists the serial numbers that were found), several
+            devices are attached and neither is given (``"usb"``), the device
+            is in DVI mode (``"usb"``), or the device cannot be opened. The ``"usb"`` message
+            names the cause, such as ``usb-storage`` holding the device, missing permissions,
+            or a missing libusb. See the Linux setup in
+            :mod:`slmsuite.hardware.slms.hamamatsu`.
         """
         if backend is None:
             backend = "dll" if sys.platform == "win32" else "usb"
@@ -219,9 +337,10 @@ class Hamamatsu(SLM):
         slot_number : int OR None
             Frame memory slot to write and display. This can be passed as a ``**kwargs``
             argument to :meth:`set_phase()`. By default, the buffer slot after the displayed
-            one is written, wrapping around, or the first buffer slot if the displayed slot is
-            not a buffer slot. With more than one buffer slot this avoids tearing. If a slot is given and it
-            is the displayed one, the panel can show a partly updated frame during the write.
+            one is written (wrapping around, or the first buffer slot if the displayed slot is
+            not in :attr:`buffer_slots`), which avoids tearing if there are at least two buffer
+            slots. If a slot is given and it is the displayed one, the panel can show a partly
+            updated frame during the write.
         """
         driver = self._get_driver()
         if slot_number is None:
@@ -417,7 +536,8 @@ class Hamamatsu(SLM):
         Returns
         -------
         int
-            The LED status. On the ``"usb"`` backend this is the raw 16-bit register word.
+            The raw LED status value of the controller. On the ``"usb"`` backend this is
+            the 16-bit register word.
         """
         return self._get_driver().led_status()
 
@@ -428,7 +548,8 @@ class Hamamatsu(SLM):
         Returns
         -------
         int
-            The IO status. On the ``"usb"`` backend this is the raw 16-bit register word.
+            The raw IO status value of the controller. On the ``"usb"`` backend this is the
+            16-bit register word.
         """
         return self._get_driver().io_status()
 

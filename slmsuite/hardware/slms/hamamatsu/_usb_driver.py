@@ -9,69 +9,8 @@ frame memory and to the two display-address register words, and no other write i
 :class:`_HamamatsuUSBDriver` opens one controller and exposes the interface that
 :class:`.Hamamatsu` shares with the DLL driver. It is selected with ``backend="usb"``.
 
-Linux setup
-~~~~~~~~~~~
-The driver needs ``libusb-1.0`` (a system package) and ``pyusb``. ``pyusb`` is part of the
-``slms`` extra:
-
-.. code-block:: console
-
-    pip install -e ".[slms]"
-
-Or install ``pyusb`` alone with ``pip install pyusb``.
-
-The SLM must be in USB (trigger) mode. Switch modes with Hamamatsu's Windows software. The
-driver refuses to open an SLM in DVI mode. Use :class:`.ScreenMirrored` for DVI.
-
-The kernel binds the controller to ``usb-storage`` or ``uas`` by default, which blocks access
-from user space. Tell ``usb-storage`` to ignore the device (quirk flag ``i``) in
-``/etc/modprobe.d/hamamatsu-slm.conf``:
-
-.. code-block:: text
-
-    options usb-storage quirks=0661:5101:i
-
-``quirks`` is a single comma-separated list, so merge this entry with any existing ones. If
-``usb-storage`` is built into the kernel, add ``usb-storage.quirks=0661:5101:i`` to the kernel
-command line instead. ``modprobe`` options are read only when the module loads. To apply the
-change, reload the module and replug the SLM USB cable:
-
-.. code-block:: console
-
-    sudo modprobe -r uas usb_storage && sudo modprobe usb_storage
-
-Alternatively, set the option on the loaded module, then replug the cable. This write replaces
-the whole list, so include any existing entries:
-
-.. code-block:: console
-
-    echo 0661:5101:i | sudo tee /sys/module/usb_storage/parameters/quirks
-
-To open the device without root, add a udev rule such as
-``/etc/udev/rules.d/99-hamamatsu-slm.rules``. Use any group, add your user to it, and log in
-again:
-
-.. code-block:: text
-
-    SUBSYSTEM=="usb", ATTR{idVendor}=="0661", ATTR{idProduct}=="5101", MODE="0660", GROUP="plugdev"
-
-.. code-block:: console
-
-    sudo udevadm control --reload && sudo udevadm trigger
-
-Safety
-~~~~~~
-The driver never writes the controller's SD card, never reboots the controller, never changes
-the mode, and never touches the fan. It writes only frame memory, which is volatile and lost at
-power-off, and the two display-address register words.
-
-Testing
-~~~~~~~
-Tests against a real controller are skipped unless enabled:
-
-.. code-block:: console
-
-    SLMSUITE_TEST_HAMAMATSU_USB=1 pytest tests/hardware -k Hardware
+The Linux setup, the safety guarantees and the tests are documented in
+:mod:`slmsuite.hardware.slms.hamamatsu`.
 """
 
 import errno
@@ -445,7 +384,8 @@ class _Controller:
         -------
         str OR None
             The NUL-terminated ASCII string in SD sector 0x5000, or None if the SD card is not
-            ready (it is ready only when the low nibble of register word 0x242 is 1) or the sector is empty.
+            ready (it is ready only when the low nibble of register word 0x242 is 1) or the
+            sector is empty.
         """
         if self.read_word(WORD_SD_STATUS) & 0xF != 1:
             return None

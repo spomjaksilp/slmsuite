@@ -2,7 +2,7 @@
 DLL backend driver for Hamamatsu SLMs.
 
 The vendor library is loaded on first use, not at import. It is looked up in the
-working directory, next to slmsuite's ``slms`` directory and in the ``hamamatsu``
+working directory, in slmsuite's ``slms`` directory and in the ``hamamatsu``
 package directory (the order of ``_dll_search_dirs``). On Windows, ctypes also searches the
 directory of ``python.exe``. ``PATH`` is not searched.
 """
