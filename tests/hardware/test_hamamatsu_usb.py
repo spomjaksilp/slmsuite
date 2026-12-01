@@ -857,22 +857,255 @@ class TestHamamatsuUSB:
             assert ddr_write_slots(device, start) == [4, 0]
             assert slm._controller.displayed_slot() == 0
 
-    def test_set_slot_number(self, open_slm, subtests):
-        """Switching slots changes the displayed frame but not ``phase`` or ``display``."""
+    def test_set_slot_number(self, open_slm):
+        """Switching slots shows the frame that was written to that slot."""
         (slm, _) = open_slm()
         frame = random_frame(5)
         slm.set_phase(frame, slot_number=5)
         slm.set_phase(random_frame(6))
-        (phase, display) = (slm.phase.copy(), slm.display.copy())
 
         slm.set_slot_number(5)
 
-        with subtests.test("the hardware shows slot 5"):
-            assert np.array_equal(slm.get_display(), frame)
+        assert np.array_equal(slm.get_display(), frame)
 
-        with subtests.test("the software state is untouched"):
-            assert np.array_equal(slm.phase, phase)
+    def test_preload_writes_without_display(self, open_slm, subtests):
+        """A preloaded slot holds the bytes ``set_phase`` would write and nothing is shown."""
+        (slm, device) = open_slm()
+        phase = np.random.default_rng(7).random(FRAME_SHAPE) * 2 * np.pi
+        (state, display) = (slm.phase.copy(), slm.display.copy())
+        (phase_before, display_before) = (slm.phase, slm.display)
+        (low, high) = (device.regs[0x110], device.regs[0x112])
+        start = len(device.cdbs)
+
+        result = slm.preload(phase, 5)
+
+        with subtests.test("returns None and writes only slot 5"):
+            assert result is None
+            assert ddr_write_slots(device, start) == [5]
+
+        with subtests.test("the display address is unchanged"):
+            assert (device.regs[0x110], device.regs[0x112]) == (low, high)
+            assert not any(
+                struct.unpack(">BBIBHB", cdb)[:2] == (0xC1, 2) for cdb in device.cdbs[start:]
+            )
+
+        with subtests.test("phase and display are unchanged"):
+            assert slm.phase is phase_before
+            assert slm.display is display_before
+            assert np.array_equal(slm.phase, state)
             assert np.array_equal(slm.display, display)
+
+        with subtests.test("the bytes equal the ones set_phase writes"):
+            preloaded = slm._controller.read_slot(5)
+            slm.set_phase(phase, slot_number=6)
+            assert np.array_equal(preloaded, slm.display)
+            assert np.array_equal(slm._controller.read_slot(6), preloaded)
+
+    def test_preload_phase_correct(self, open_slm, subtests):
+        """``phase_correct`` adds the source phase, and defaults to the SLM's setting."""
+        (slm, _) = open_slm()
+        slm.source["phase"] = np.full(slm.shape, 1.5)
+        phase = np.zeros(slm.shape)
+
+        slm.preload(phase, 4, phase_correct=True)
+        slm.preload(phase, 5, phase_correct=False)
+        slm.preload(phase, 6)
+        slm.set_phase(phase, slot_number=7, phase_correct=True)
+        slm.set_phase(phase, slot_number=8, phase_correct=False)
+        read = slm._controller.read_slot
+
+        with subtests.test("phase_correct=True"):
+            assert np.array_equal(read(4), read(7))
+
+        with subtests.test("phase_correct=False"):
+            assert np.array_equal(read(5), read(8))
+
+        with subtests.test("the default follows slm.phase_correct"):
+            assert np.array_equal(read(6), read(4))
+
+        with subtests.test("the correction changes the frame"):
+            assert not np.array_equal(read(4), read(5))
+
+    def test_preload_integer(self, open_slm):
+        """Integer data passes through unchanged."""
+        (slm, _) = open_slm()
+        frame = random_frame(8)
+
+        slm.preload(frame, 5)
+
+        assert np.array_equal(slm._controller.read_slot(5), frame)
+
+    @pytest.mark.parametrize("slot", [0, 1, 819, -1])
+    def test_preload_refuses_slots(self, open_slm, slot):
+        """Buffer slots and slots outside frame memory raise ValueError before any traffic."""
+        (slm, device) = open_slm()
+        start = len(device.cdbs)
+
+        with pytest.raises(ValueError, match="slot"):
+            slm.preload(np.zeros(slm.shape), slot)
+
+        assert len(device.cdbs) == start
+
+    def test_preload_refuses_displayed_slot(self, open_slm):
+        """The displayed slot raises ValueError before any frame memory write."""
+        (slm, device) = open_slm()
+        slm.set_phase(random_frame(9), slot_number=5)
+        start = len(device.cdbs)
+
+        with pytest.raises(ValueError, match="displayed"):
+            slm.preload(np.zeros(slm.shape), 5)
+
+        assert ddr_write_slots(device, start) == []
+
+    def test_preload_restores_state_on_error(self, open_slm):
+        """A failing conversion leaves phase and display as they were."""
+        (slm, _) = open_slm()
+        (state, display) = (slm.phase.copy(), slm.display.copy())
+        (phase_before, display_before) = (slm.phase, slm.display)
+
+        with pytest.raises(TypeError, match="integer type"):
+            slm.preload(np.zeros(slm.shape, dtype=np.uint16), 5)
+
+        assert slm.phase is phase_before
+        assert slm.display is display_before
+        assert np.array_equal(slm.phase, state)
+        assert np.array_equal(slm.display, display)
+
+    @pytest.mark.parametrize("path", ["preload", "set_phase"])
+    def test_failed_write_drops_cache_entry(self, open_slm, monkeypatch, path):
+        """A frame memory write that fails leaves no stale cache entry for the slot."""
+        (slm, _) = open_slm()
+        old = random_frame(30)
+        slm.set_phase(old, slot_number=5)
+
+        def fail(*args):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(slm._controller, "write_ddr", fail)
+        write = {
+            "preload": lambda: slm.preload(random_frame(31), 6),
+            "set_phase": lambda: slm.set_phase(random_frame(31), slot_number=6),
+        }[path]
+        slm._slot_cache[6] = old.copy()
+
+        with pytest.raises(RuntimeError, match="boom"):
+            write()
+
+        assert 6 not in slm._slot_cache
+
+    def test_double_buffer_spares_preloaded(self, open_slm):
+        """Default writes after preloads touch only the buffer slots."""
+        (slm, device) = open_slm()
+        start = len(device.cdbs)
+        frames = {slot: random_frame(slot) for slot in (2, 3, 4)}
+        for slot, frame in frames.items():
+            slm.preload(frame, slot)
+
+        for seed in range(10, 14):
+            slm.set_phase(random_frame(seed))
+
+        assert set(ddr_write_slots(device, start)[3:]) == {0, 1}
+        for slot, frame in frames.items():
+            assert np.array_equal(slm._controller.read_slot(slot), frame)
+
+    def test_set_slot_number_updates_state(self, open_slm, subtests):
+        """Switching to a preloaded slot sets ``display`` and the realized ``phase``."""
+        (slm, _) = open_slm()
+        phase = np.random.default_rng(10).random(slm.shape) * 2 * np.pi
+        slm.preload(phase, 5)
+        slm.set_phase(random_frame(11))
+        expected = slm._gray2phase(np.arange(slm.bitresolution))[slm._controller.read_slot(5)]
+
+        slm.set_slot_number(5)
+
+        with subtests.test("display is the frame"):
+            assert np.array_equal(slm.display, slm._controller.read_slot(5))
+
+        with subtests.test("phase is the realized phase"):
+            assert np.allclose(slm.phase, expected, atol=1e-5)
+            assert slm.phase.min() >= 0
+            assert slm.phase.max() < 2 * np.pi
+
+        with subtests.test("the realized phase is close to the request"):
+            assert np.abs(np.angle(np.exp(1j * (slm.phase - phase)))).max() < 2 * np.pi / 256
+
+    def test_set_slot_number_renders_viewer(self, open_slm):
+        """A viewer, if set, renders the switched frame."""
+        (slm, _) = open_slm()
+        slm.preload(random_frame(12), 5)
+        rendered = []
+        slm.viewer = SimpleNamespace(render=rendered.append)
+
+        slm.set_slot_number(5)
+
+        assert len(rendered) == 1
+
+    def test_set_slot_number_cache_miss(self, open_slm, subtests):
+        """A slot that this instance did not write is read back once, then cached."""
+        device = FakeUnit()
+        frame = random_frame(13)
+        (writer, _) = open_slm(device=device)
+        writer.preload(frame, 5)
+        writer.close()
+        (slm, _) = open_slm(device=device)
+        reads = []
+        read_slot = slm._controller.read_slot
+        slm._controller.read_slot = lambda slot: reads.append(slot) or read_slot(slot)
+
+        slm.set_slot_number(5)
+        slm.set_slot_number(2)
+        slm.set_slot_number(5)
+
+        with subtests.test("slot 5 is read once, slot 2 once"):
+            assert reads == [5, 2]
+
+        with subtests.test("the frame of the earlier session is used"):
+            assert np.array_equal(slm.display, read_slot(5))
+            assert np.array_equal(slm.display, frame)
+
+    def test_explicit_slot_updates_cache(self, open_slm, subtests):
+        """An explicit write refreshes the cache entry, in place, and a switch needs no read."""
+        (slm, _) = open_slm()
+        read_slot = slm._controller.read_slot
+        reads = []
+        slm._controller.read_slot = lambda slot: reads.append(slot) or read_slot(slot)
+        slm.set_phase(random_frame(14), slot_number=4)
+        entry = slm._slot_cache[4]
+        frame = random_frame(15)
+
+        slm.set_phase(frame, slot_number=4)
+        slm.set_phase(random_frame(16), slot_number=5)
+        slm.set_slot_number(4)
+
+        with subtests.test("the entry is updated in place"):
+            assert slm._slot_cache[4] is entry
+            assert np.array_equal(entry, frame)
+
+        with subtests.test("the cache is not an alias of display"):
+            assert not np.shares_memory(slm._slot_cache[4], slm.display)
+
+        with subtests.test("no readback"):
+            assert reads == []
+            assert np.array_equal(slm.display, frame)
+
+    def test_default_writes_are_cached(self, open_slm):
+        """Slots written by the double buffer are cached too."""
+        (slm, _) = open_slm()
+        frame = random_frame(17)
+
+        slm.set_phase(frame)
+
+        assert set(slm._slot_cache) == {1, 0}
+        assert np.array_equal(slm._slot_cache[0], frame)
+
+    def test_close_clears_cache(self, open_slm):
+        """Closing drops the cached frames."""
+        (slm, _) = open_slm()
+        slm.preload(random_frame(18), 5)
+
+        slm.close()
+
+        assert slm._slot_cache == {}
 
     def test_set_slot_number_range(self, open_slm):
         """A slot outside frame memory raises ValueError."""
@@ -1362,6 +1595,43 @@ class TestHamamatsuUSBHardware:
 
         with subtests.test("slot 0 is displayed again"):
             assert np.array_equal(slm.get_display(), buffered)
+
+    def test_preload(self, slm, subtests):
+        """Slots 2-5 can be preloaded, then shown with a cached switch."""
+        slots = (2, 3, 4, 5)
+        frames = {slot: random_frame(40 + slot) for slot in slots}
+        slm.set_phase(random_frame(39))
+        before = display_address(slm)
+
+        for slot in slots:
+            slm.preload(frames[slot], slot)
+        after = display_address(slm)
+
+        with subtests.test("register 0x44 is unchanged by the preloads"):
+            assert after == before
+
+        with subtests.test("slots 0 and 1 are refused"):
+            for slot in (0, 1):
+                with pytest.raises(ValueError, match="slot"):
+                    slm.preload(frames[2], slot)
+
+        times = []
+        for _ in range(TIMING_COUNT):
+            for slot in slots:
+                start = time.perf_counter()
+                slm.set_slot_number(slot)
+                times.append((time.perf_counter() - start) * 1e3)
+        median = statistics.median(times)
+        logging.getLogger(__name__).info("median cached switch: %.1f ms (limit 5 ms)", median)
+
+        for slot in slots:
+            slm.set_slot_number(slot)
+            with subtests.test(f"slot {slot} reads back"):
+                assert np.array_equal(slm.get_display(), frames[slot])
+                assert np.array_equal(slm.display, frames[slot])
+
+        with subtests.test("median cached switch"):
+            assert median < 5
 
     def test_timing(self, slm, subtests):
         """Median driver write, phase write and slot switch stay under their limits."""

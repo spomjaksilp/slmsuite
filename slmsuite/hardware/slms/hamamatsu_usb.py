@@ -104,7 +104,7 @@ import numpy as np
 
 from slmsuite._logging import make_logger
 from slmsuite.hardware.slms.slm import SLM
-from slmsuite.misc.xp import as_numpy
+from slmsuite.misc.xp import as_backend, as_numpy
 
 try:
     import usb.core
@@ -739,6 +739,13 @@ class HamamatsuUSB(SLM):
     never changed. The frame memory is volatile, and slots that were never written hold
     arbitrary data.
 
+    :meth:`preload` writes a frame to any slot outside :attr:`buffer_slots` without showing it,
+    and :meth:`set_slot_number` then shows it in about a millisecond. The instance keeps the
+    8-bit frame of every slot that it wrote, about 1.3 MB per slot (up to about 1.07 GB for all
+    819 slots of the 1272x1024 head), until :meth:`close`. The cache is trusted until then: it
+    goes stale if anything else writes a slot, such as the vendor software, another process or
+    a second instance.
+
     Caution
     ~~~~~~~
     Writing the displayed slot in place, which ``slot_number`` does when it names the slot that
@@ -808,6 +815,8 @@ class HamamatsuUSB(SLM):
         """
         self.serial_number = None
         self._controller = None
+        self._slot_cache = {}
+        self._scratch = None
         self._transport = _BulkOnlyTransport(_open_device(serial_number, device))
         try:
             self._controller = _Controller(self._transport)
@@ -876,8 +885,23 @@ class HamamatsuUSB(SLM):
         if slot_number is None:
             displayed = controller.displayed_slot()
             slot_number = next(slot for slot in self.buffer_slots if slot != displayed)
-        controller.write_slot(slot_number, as_numpy(display))
+        frame = as_numpy(display)
+        self._write_frame(slot_number, frame)
         controller.display_slot(slot_number)
+
+    def _write_frame(self, slot, frame):
+        """
+        Write a frame to a slot and cache it, reusing the array of an earlier cache entry.
+
+        The entry is dropped first, so a write that fails partway leaves no stale frame.
+        """
+        cached = self._slot_cache.pop(slot, None)
+        self._get_controller().write_slot(slot, frame)
+        if cached is None or cached.shape != frame.shape:
+            cached = frame.copy()
+        else:
+            np.copyto(cached, frame)
+        self._slot_cache[slot] = cached
 
     def _get_controller(self):
         """The controller, or a RuntimeError if the SLM is closed."""
@@ -885,19 +909,94 @@ class HamamatsuUSB(SLM):
             raise RuntimeError("Failed to access the Hamamatsu SLM: it is closed.")
         return self._controller
 
+    def preload(self, phase, slot_number, phase_correct=None):
+        """
+        Write a frame to a slot of the frame memory without displaying it.
+
+        The frame is converted exactly as :meth:`set_phase` converts it. Show it later with
+        :meth:`set_slot_number`. Neither the display nor :attr:`phase` and :attr:`display` change.
+        The instance keeps the frame, so a later :meth:`set_slot_number` needs no readback.
+        This method is not safe to call while another thread calls :meth:`set_phase`.
+
+        Parameters
+        ----------
+        phase : numpy.ndarray OR cupy.ndarray OR None
+            Phase in radians, or ``uint8`` data to write directly. See :meth:`set_phase`.
+        slot_number : int
+            The slot to write. It must not be one of :attr:`buffer_slots` or the displayed slot,
+            because the default writes of :meth:`set_phase` overwrite the former and the panel
+            would show a partly updated frame for the latter.
+        phase_correct : bool OR None
+            Whether to add wavefront correction. See :meth:`set_phase`.
+
+        Raises
+        ------
+        ValueError
+            If the slot is outside the frame memory, in :attr:`buffer_slots`, or displayed.
+            Nothing is written.
+        """
+        controller = self._get_controller()
+        slot_number = operator.index(slot_number)
+        slots = controller.geometry().slots
+        if not 0 <= slot_number < slots:
+            raise ValueError(f"Invalid slot {slot_number}, expected 0..{slots - 1}.")
+        if slot_number in self.buffer_slots:
+            raise ValueError(
+                f"Invalid slot {slot_number}: it is one of the buffer slots {self.buffer_slots}."
+            )
+        if slot_number == controller.displayed_slot():
+            raise ValueError(f"Invalid slot {slot_number}: it is the displayed slot.")
+        (phase_state, display_state) = (self.phase, self.display)
+        if self._scratch is None:
+            self._scratch = (self.xp.empty_like(phase_state), self.xp.empty_like(display_state))
+        (self.phase, self.display) = self._scratch
+        try:
+            frame = as_numpy(self._set_phase_sw(phase, phase_correct))
+        finally:
+            (self.phase, self.display) = (phase_state, display_state)
+        self._write_frame(slot_number, frame)
+
     def set_slot_number(self, slot_number=0):
         """
         Display the frame stored in a slot of the frame memory.
 
-        This changes only the hardware. :attr:`phase` and :attr:`display` keep describing the
-        last frame written with :meth:`set_phase`.
+        :attr:`display` becomes the frame of the slot. :attr:`phase` becomes the phase that this
+        frame realizes, wrapped to [0, 2 pi). It is the quantized phase that was shown, so it
+        can differ from the phase that was requested by up to one grayscale level, and it
+        contains the wavefront correction if that was applied. It comes from the table of
+        :meth:`.SLM._gray2phase`, which can differ by one grayscale level from the phase that
+        :meth:`set_phase` stores for the same ``uint8`` frame.
+        A slot that this instance wrote with :meth:`preload` or :meth:`set_phase` is cached, and
+        the switch takes about a millisecond. Any other slot is read back once, which takes about
+        80 ms, and is cached. A frame of an earlier session is therefore shown correctly, as long
+        as the device has not lost power. The cache is trusted until :meth:`close`, so the
+        displayed frame and :attr:`display` are wrong if anything else wrote the slot since, such
+        as the vendor software, another process or a second instance.
 
         Parameters
         ----------
         slot_number : int
             The number of the frame memory slot. Defaults to 0.
+
+        Raises
+        ------
+        ValueError
+            If the slot is outside the frame memory.
         """
-        self._get_controller().display_slot(slot_number)
+        controller = self._get_controller()
+        slot_number = operator.index(slot_number)
+        frame = self._slot_cache.get(slot_number)
+        if frame is None:
+            logger.info("Reading slot %d back from the Hamamatsu SLM (cache miss).", slot_number)
+            frame = controller.read_slot(slot_number)
+            self._slot_cache[slot_number] = frame
+        controller.display_slot(slot_number)
+        xp = self.xp
+        xp.copyto(self.display, as_backend(frame, xp))
+        table = self._gray2phase(xp.arange(self.bitresolution))
+        xp.copyto(self.phase, table[self.display])
+        if self.viewer is not None:
+            self.viewer.render(self._viewer_frame)
 
     def get_display(self):
         """
@@ -995,5 +1094,7 @@ class HamamatsuUSB(SLM):
         transport = getattr(self, "_transport", None)
         self._transport = None
         self._controller = None
+        self._slot_cache = {}
+        self._scratch = None
         if transport is not None:
             transport.close()
