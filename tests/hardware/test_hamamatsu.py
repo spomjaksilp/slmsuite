@@ -14,7 +14,7 @@ import pytest
 
 from slmsuite.hardware.slms.hamamatsu import Hamamatsu, _dll_driver
 from slmsuite.hardware.slms.hamamatsu._dll_driver import _dll_search_dirs, _HamamatsuDLLDriver
-from slmsuite.hardware.slms.hamamatsu_usb import _HamamatsuUSBDriver
+from slmsuite.hardware.slms.hamamatsu._usb_driver import _HamamatsuUSBDriver
 
 BOARD_ID = 3
 SHAPE = (1024, 1272)
@@ -241,7 +241,7 @@ class TestDLLDriverInterface:
 
 class TestHamamatsuDLL:
     def test_open_passes_ctypes_signatures(self, dll):
-        slm = Hamamatsu()
+        slm = Hamamatsu(backend="dll")
         slm.close()
 
         argtypes = {
@@ -258,7 +258,7 @@ class TestHamamatsuDLL:
         assert (dll.Open_Dev.restype, dll.Close_Dev.restype) == (c_int, c_int)
 
     def test_hardware_calls_pass_ctypes_signatures(self, dll):
-        slm = Hamamatsu()
+        slm = Hamamatsu(backend="dll")
 
         slm.set_phase(None)
         slm.get_display()
@@ -286,7 +286,7 @@ class TestHamamatsuDLL:
     def test_mode_calls_pass_ctypes_signatures(self, dll):
         dll.mode = 0
 
-        Hamamatsu()
+        Hamamatsu(backend="dll")
 
         assert (dll.Mode_Select.argtypes, dll.Reboot.argtypes) == (
             [c_uint8, c_uint32],
@@ -294,19 +294,19 @@ class TestHamamatsuDLL:
         )
 
     def test_init_reads_serial_and_board_id(self, dll):
-        slm = Hamamatsu()
+        slm = Hamamatsu(backend="dll")
 
         assert (slm.serial_number, slm.board_id) == ("X15213-02", BOARD_ID)
 
     @pytest.mark.parametrize("requested", ["X15213-02", "X15213", "SN-X15213-02-A"])
     def test_serial_match_is_substring_either_way(self, dll, requested):
-        slm = Hamamatsu(serial_number=requested)
+        slm = Hamamatsu(backend="dll", serial_number=requested)
 
         assert slm.serial_number == "X15213-02"
 
     def test_serial_mismatch_closes_device_and_raises(self, dll):
         with pytest.raises(RuntimeError, match=r"Could not find 'OTHER'\. Found 'X15213-02'"):
-            Hamamatsu(serial_number="OTHER")
+            Hamamatsu(backend="dll", serial_number="OTHER")
 
         assert dll.args("Close_Dev")[0] == (ARRAY, 1)
 
@@ -331,10 +331,10 @@ class TestHamamatsuDLL:
         dll.n_dev = 0
 
         with pytest.raises(RuntimeError, match="No Hamamatsu devices found"):
-            Hamamatsu()
+            Hamamatsu(backend="dll")
 
     def test_usb_mode_skips_mode_select(self, dll):
-        Hamamatsu()
+        Hamamatsu(backend="dll")
 
         assert dll.names()[:3] == ["Open_Dev", "Check_HeadSerial", "Mode_Check"]
         assert "Mode_Select" not in dll.names()
@@ -343,7 +343,7 @@ class TestHamamatsuDLL:
     def test_dvi_mode_selects_usb_then_reboots(self, dll):
         dll.mode = 0
 
-        Hamamatsu()
+        Hamamatsu(backend="dll")
 
         assert dll.names()[:5] == [
             "Open_Dev",
@@ -359,7 +359,7 @@ class TestHamamatsuDLL:
         dll.mode = 7
 
         with pytest.raises(RuntimeError, match="Unknown SLM mode 7"):
-            Hamamatsu()
+            Hamamatsu(backend="dll")
 
         assert dll.names()[-1] == "Close_Dev"
 
@@ -368,37 +368,37 @@ class TestHamamatsuDLL:
         dll.failing.add("Mode_Select")
 
         with pytest.raises(RuntimeError, match="Failed to set Hamamatsu SLM mode"):
-            Hamamatsu()
+            Hamamatsu(backend="dll")
 
         assert "Reboot" not in dll.names()
         assert dll.names()[-1] == "Close_Dev"
 
     def test_init_writes_flat_frame_through_slot_zero(self, dll):
-        slm = Hamamatsu()
+        slm = Hamamatsu(backend="dll")
 
         assert dll.names()[3:5] == ["Write_FMemArray", "Change_DispSlot"]
         assert dll.memory[0] == slm.display.tobytes()
         assert set(dll.memory[0]) == {255}
 
-    def test_set_phase_writes_slot_zero_then_changes_slot(self, dll):
-        slm = Hamamatsu()
+    def test_set_phase_writes_other_buffer_slot_then_changes_slot(self, dll):
+        slm = Hamamatsu(backend="dll")
         dll.calls.clear()
 
         slm.set_phase(_pattern())
 
-        assert dll.args("Write_FMemArray") == [(BOARD_ID, ARRAY, SIZE, 1272, 1024, 0)]
+        assert dll.args("Write_FMemArray") == [(BOARD_ID, ARRAY, SIZE, 1272, 1024, 1)]
         assert dll.names() == ["Write_FMemArray", "Change_DispSlot"]
-        assert dll.args("Change_DispSlot") == [(BOARD_ID, 0)]
+        assert dll.args("Change_DispSlot") == [(BOARD_ID, 1)]
 
     def test_set_phase_sends_display_bytes(self, dll):
-        slm = Hamamatsu()
+        slm = Hamamatsu(backend="dll")
 
         slm.set_phase(_pattern())
 
-        assert dll.memory[0] == slm.display.tobytes()
+        assert dll.memory[1] == slm.display.tobytes()
 
     def test_set_phase_hw_honours_slot_number(self, dll):
-        slm = Hamamatsu()
+        slm = Hamamatsu(backend="dll")
         dll.calls.clear()
 
         slm._set_phase_hw(_pattern(), slot_number=5)
@@ -407,7 +407,7 @@ class TestHamamatsuDLL:
         assert dll.args("Change_DispSlot") == [(BOARD_ID, 5)]
 
     def test_set_phase_write_failure_raises_without_changing_slot(self, dll):
-        slm = Hamamatsu()
+        slm = Hamamatsu(backend="dll")
         dll.calls.clear()
         dll.failing.add("Write_FMemArray")
 
@@ -417,7 +417,8 @@ class TestHamamatsuDLL:
         assert "Change_DispSlot" not in dll.names()
 
     def test_set_slot_number_changes_slot(self, dll):
-        slm = Hamamatsu()
+        slm = Hamamatsu(backend="dll")
+        dll.memory[4] = _pattern().tobytes()
         dll.calls.clear()
 
         slm.set_slot_number(4)
@@ -425,14 +426,15 @@ class TestHamamatsuDLL:
         assert dll.args("Change_DispSlot") == [(BOARD_ID, 4)]
 
     def test_change_slot_failure_raises(self, dll):
-        slm = Hamamatsu()
+        slm = Hamamatsu(backend="dll")
+        dll.memory[1] = _pattern().tobytes()
         dll.failing.add("Change_DispSlot")
 
         with pytest.raises(RuntimeError, match="Failed to change the display slot"):
             slm.set_slot_number(1)
 
     def test_get_display_reads_displayed_slot(self, dll):
-        slm = Hamamatsu()
+        slm = Hamamatsu(backend="dll")
         slm._set_phase_hw(_pattern())
         dll.calls.clear()
 
@@ -443,38 +445,38 @@ class TestHamamatsuDLL:
         assert np.array_equal(display, _pattern())
 
     def test_get_display_failure_raises(self, dll):
-        slm = Hamamatsu()
+        slm = Hamamatsu(backend="dll")
         dll.failing.add("Check_Disp_IMG")
 
         with pytest.raises(RuntimeError, match="Failed to read from Hamamatsu SLM"):
             slm.get_display()
 
     def test_get_temperature_returns_head_and_controller(self, dll):
-        slm = Hamamatsu()
+        slm = Hamamatsu(backend="dll")
 
         assert slm.get_temperature() == (25.5, 31.25)
 
     def test_get_temperature_failure_raises(self, dll):
-        slm = Hamamatsu()
+        slm = Hamamatsu(backend="dll")
         dll.failing.add("Check_Temp")
 
         with pytest.raises(RuntimeError, match="Could not check Hamamatsu temperature"):
             slm.get_temperature()
 
     def test_get_led_status_returns_list_of_ten(self, dll):
-        slm = Hamamatsu()
+        slm = Hamamatsu(backend="dll")
 
         assert slm.get_led_status() == list(range(10))
 
     def test_get_led_status_failure_raises(self, dll):
-        slm = Hamamatsu()
+        slm = Hamamatsu(backend="dll")
         dll.failing.add("Check_LED")
 
         with pytest.raises(RuntimeError, match="Could not check Hamamatsu LED status"):
             slm.get_led_status()
 
     def test_close_closes_the_board(self, dll):
-        slm = Hamamatsu()
+        slm = Hamamatsu(backend="dll")
         dll.calls.clear()
 
         slm.close()
@@ -482,7 +484,7 @@ class TestHamamatsuDLL:
         assert dll.args("Close_Dev") == [(ARRAY, 1)]
 
     def test_close_idempotent_dll(self, dll):
-        slm = Hamamatsu()
+        slm = Hamamatsu(backend="dll")
 
         slm.close()
         slm.close()
@@ -492,12 +494,149 @@ class TestHamamatsuDLL:
     def test_close_idempotent_after_failed_init(self, dll):
         slm = Hamamatsu.__new__(Hamamatsu)
         with pytest.raises(RuntimeError, match="Could not find 'OTHER'"):
-            Hamamatsu.__init__(slm, serial_number="OTHER")
+            Hamamatsu.__init__(slm, backend="dll", serial_number="OTHER")
 
         slm.close()
         slm.close()
 
         assert dll.names().count("Close_Dev") == 1
+
+
+class TestHamamatsuBackends:
+    @pytest.mark.parametrize(
+        ("platform", "expected"), [("win32", "dll"), ("linux", "usb"), ("darwin", "usb")]
+    )
+    def test_default_backend(self, monkeypatch, platform, expected):
+        opened = []
+
+        class Stop(Exception):
+            pass
+
+        def record(name):
+            def open_(self):
+                opened.append(name)
+                raise Stop
+
+            return open_
+
+        monkeypatch.setattr(sys, "platform", platform)
+        monkeypatch.setattr(_HamamatsuDLLDriver, "open", record("dll"))
+        monkeypatch.setattr(_HamamatsuUSBDriver, "open", record("usb"))
+
+        with pytest.raises(Stop):
+            Hamamatsu()
+
+        assert opened == [expected]
+
+    def test_unknown_backend(self):
+        with pytest.raises(ValueError, match="Unknown backend 'ftdi'"):
+            Hamamatsu(backend="ftdi")
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="the DLL may load on Windows")
+    def test_dll_backend_on_linux_raises_importerror(self):
+        _dll_driver._load_library.cache_clear()
+
+        with pytest.raises(ImportError, match=r"(?s)hpkSLMdaLV\.dll.*hpkSLMda\.dll"):
+            Hamamatsu(backend="dll")
+
+    def test_device_requires_usb(self, dll):
+        with pytest.raises(ValueError, match="device"):
+            Hamamatsu(backend="dll", device=(1, 2))
+
+        assert dll.calls == []
+
+    def test_dll_default_resolution(self, dll):
+        slm = Hamamatsu(backend="dll")
+
+        assert slm.shape == SHAPE
+
+    def test_dll_double_buffer(self, dll):
+        slm = Hamamatsu(backend="dll")
+        dll.calls.clear()
+
+        for seed in range(3):
+            slm.set_phase(np.full(SHAPE, seed, dtype=np.uint8))
+
+        assert [args[-1] for args in dll.args("Write_FMemArray")] == [1, 0, 1]
+        assert [args[-1] for args in dll.args("Change_DispSlot")] == [1, 0, 1]
+
+    def test_dll_preload(self, dll):
+        slm = Hamamatsu(backend="dll")
+        frame = _pattern()
+        dll.calls.clear()
+
+        slm.preload(frame, 5)
+
+        assert dll.names() == ["Write_FMemArray"]
+        assert dll.args("Write_FMemArray")[0][-1] == 5
+        assert dll.memory[5] == frame.tobytes()
+        assert dll.displayed == 0
+
+    @pytest.mark.parametrize("slot", [0, 1, 2000])
+    def test_dll_preload_refuses_slots(self, dll, slot):
+        slm = Hamamatsu(backend="dll")
+        dll.calls.clear()
+
+        with pytest.raises(ValueError, match="slot"):
+            slm.preload(_pattern(), slot)
+
+        assert dll.calls == []
+
+    @pytest.mark.parametrize("slot", [-1, 819])
+    def test_dll_explicit_slot_out_of_range_raises(self, dll, slot):
+        slm = Hamamatsu(backend="dll")
+        dll.calls.clear()
+
+        with pytest.raises(ValueError, match="slot"):
+            slm.set_phase(_pattern(), slot_number=slot)
+
+        assert dll.calls == []
+
+    def test_dll_preload_refuses_explicitly_displayed_slot(self, dll):
+        slm = Hamamatsu(backend="dll")
+        slm.set_phase(_pattern(), slot_number=5)
+
+        with pytest.raises(ValueError, match="displayed"):
+            slm.preload(_pattern(), 5)
+
+    def test_dll_info_is_not_implemented(self):
+        with pytest.raises(NotImplementedError):
+            Hamamatsu.info(backend="dll")
+
+    def test_info_rejects_unknown_backend(self):
+        with pytest.raises(ValueError, match="Unknown backend"):
+            Hamamatsu.info(backend="bad")
+
+    def test_default_name_is_hamamatsu(self, dll):
+        slm = Hamamatsu(backend="dll")
+
+        assert slm.name == "Hamamatsu"
+
+    def test_dll_set_slot_number_survives_failed_readback(self, dll, caplog):
+        slm = Hamamatsu(backend="dll")
+        before = (slm.phase.copy(), slm.display.copy())
+        dll.failing.add("Check_FMem_Slot")
+        dll.calls.clear()
+
+        with caplog.at_level("WARNING"):
+            slm.set_slot_number(7)
+
+        assert dll.args("Change_DispSlot") == [(BOARD_ID, 7)]
+        assert "Could not read slot 7" in caplog.text
+        assert np.array_equal(slm.phase, before[0])
+        assert np.array_equal(slm.display, before[1])
+
+    def test_dll_set_slot_number_cache_miss(self, dll):
+        slm = Hamamatsu(backend="dll")
+        frame = _pattern()
+        dll.memory[7] = frame.tobytes()
+        dll.calls.clear()
+
+        slm.set_slot_number(7)
+        slm.set_slot_number(7)
+
+        assert dll.names() == ["Check_FMem_Slot", "Change_DispSlot", "Change_DispSlot"]
+        assert np.array_equal(slm.display, frame)
 
 
 class TestHamamatsuLoader:
@@ -531,7 +670,7 @@ class TestHamamatsuLoader:
         monkeypatch.setattr(ctypes, "WinDLL", missing, raising=False)
 
         with pytest.raises(ImportError, match=r"(?s)hpkSLMdaLV\.dll.*hpkSLMda\.dll"):
-            Hamamatsu()
+            Hamamatsu(backend="dll")
 
     def test_load_library_loads_once(self, monkeypatch):
         loaded = []

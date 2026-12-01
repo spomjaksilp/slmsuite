@@ -93,7 +93,7 @@ the user can install selectively.
       `pyyaml <https://pypi.org/project/PyYAML/>`_, for Texas Instruments PLMs
     - `pyusb <https://pyusb.github.io/pyusb/>`_ and the system package ``libusb-1.0``,
       for Hamamatsu SLMs on Linux
-      (:mod:`~slmsuite.hardware.slms.hamamatsu_usb`, which also documents the udev and modprobe setup)
+      (:mod:`~slmsuite.hardware.slms.hamamatsu`, which also documents the udev and modprobe setup)
     - Other SLMs are loaded via their vendor's SDK or .dll.
 - Image saving ``pip install -e ".[images]"``
     - For most images and videos, `imageio <https://imageio.readthedocs.io/en/stable/>`_

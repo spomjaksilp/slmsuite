@@ -15,9 +15,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-import slmsuite.hardware.slms.hamamatsu_usb as hamamatsu_usb
-from slmsuite.hardware.slms.hamamatsu_usb import (
-    HamamatsuUSB,
+from slmsuite.hardware.slms.hamamatsu import Hamamatsu, _usb_driver
+from slmsuite.hardware.slms.hamamatsu._usb_driver import (
     _BulkOnlyTransport,
     _cdb,
     _Controller,
@@ -200,7 +199,7 @@ def fake_usb(monkeypatch):
             dispose_resources=lambda dev: released.append(("dispose",)),
         ),
     )
-    monkeypatch.setattr(hamamatsu_usb, "usb", usb)
+    monkeypatch.setattr(_usb_driver, "usb", usb)
     usb.released = released
     usb.claimed = claimed
     return usb
@@ -747,7 +746,7 @@ class TestHamamatsuUSB:
 
     @pytest.fixture
     def open_slm(self, fake_usb, devices):
-        """A factory that opens a ``HamamatsuUSB`` on one fake unit and returns both."""
+        """A factory that opens a ``Hamamatsu`` on one fake unit and returns both."""
 
         def open_slm(*args, device=None, **kwargs):
             device = FakeUnit() if device is None else device
@@ -755,7 +754,7 @@ class TestHamamatsuUSB:
             fake_usb.core.find = lambda **find_kwargs: [device]
             kwargs.setdefault("settle_time_s", 0)
             kwargs.setdefault("gpu", False)
-            return (HamamatsuUSB(*args, **kwargs), device)
+            return (Hamamatsu(*args, backend="usb", **kwargs), device)
 
         return open_slm
 
@@ -1185,7 +1184,7 @@ class TestHamamatsuUSB:
             slm.set_phase(random_frame(7))
 
         with subtests.test("close and __del__ on an object whose init failed"):
-            half = HamamatsuUSB.__new__(HamamatsuUSB)
+            half = Hamamatsu.__new__(Hamamatsu)
             half.close()
             half.__del__()
 
@@ -1221,7 +1220,7 @@ class TestHamamatsuUSB:
         fake_usb.core.find = lambda **kwargs: []
 
         with pytest.raises(RuntimeError, match="No Hamamatsu"):
-            HamamatsuUSB(gpu=False)
+            Hamamatsu(backend="usb", gpu=False)
 
     def test_no_libusb_backend(self, fake_usb):
         """A missing libusb backend raises and names libusb-1.0."""
@@ -1232,14 +1231,14 @@ class TestHamamatsuUSB:
         fake_usb.core.find = no_backend
 
         with pytest.raises(RuntimeError, match=r"libusb-1\.0"):
-            HamamatsuUSB(gpu=False)
+            Hamamatsu(backend="usb", gpu=False)
 
     def test_no_pyusb(self, monkeypatch):
         """Without pyusb the constructor raises an ImportError with the install command."""
-        monkeypatch.setattr(hamamatsu_usb, "usb", None)
+        monkeypatch.setattr(_usb_driver, "usb", None)
 
         with pytest.raises(ImportError, match="pip install pyusb"):
-            HamamatsuUSB(gpu=False)
+            Hamamatsu(backend="usb", gpu=False)
 
     @pytest.mark.parametrize("call", ["is_kernel_driver_active", "claim_interface"])
     def test_permission_denied_names_udev(self, open_slm, fake_usb, call):
@@ -1313,11 +1312,18 @@ class TestHamamatsuUSB:
         with pytest.raises(RuntimeError, match="it is closed"):
             getattr(slm, method)()
 
-    def test_positional_arguments_mirror_windows_class(self, open_slm):
-        """Serial number, then wavelength, as in ``Hamamatsu``, and ``verbose`` is accepted."""
-        (slm, _) = open_slm(None, 0.76, verbose=True)
+    def test_upstream_positional_call(self, open_slm):
+        """Upstream's positional call opens on the USB backend."""
+        (slm, _) = open_slm(None, 0.759, (1272, 1024))
 
-        assert slm.wav_um == 0.76
+        assert (slm.wav_um, slm.shape, slm.backend) == (0.759, FRAME_SHAPE, "usb")
+
+    def test_verbose_is_ignored_with_a_warning(self, open_slm):
+        """``verbose`` warns, as upstream does, and the SLM opens."""
+        with pytest.warns(UserWarning, match="verbose is ignored"):
+            (slm, _) = open_slm(verbose=True)
+
+        assert slm.shape == FRAME_SHAPE
 
     def test_default_write_with_unaligned_display(self, open_slm):
         """If reg 0x44 is not at a slot start, the first buffer slot is written."""
@@ -1346,7 +1352,7 @@ class TestHamamatsuUSB:
         attach("LSH0805241", "LSH0912345")
 
         with pytest.raises(RuntimeError, match=r"LSH0805241.*LSH0912345.*serial_number"):
-            HamamatsuUSB(gpu=False)
+            Hamamatsu(backend="usb", gpu=False)
 
         assert fake_usb.released.count(("release", 0)) == len(fake_usb.claimed)
 
@@ -1356,7 +1362,7 @@ class TestHamamatsuUSB:
 
         for requested in ("0805241", "LSH0805241", "xxLSH0805241"):
             with subtests.test(requested=requested):
-                slm = HamamatsuUSB(serial_number=requested, gpu=False, settle_time_s=0)
+                slm = Hamamatsu(backend="usb", serial_number=requested, gpu=False, settle_time_s=0)
 
                 assert (slm.serial_number, slm.name) == ("LSH0805241", "Hamamatsu")
                 assert ddr_write_slots(units[0]) != []
@@ -1369,7 +1375,7 @@ class TestHamamatsuUSB:
         """An explicit name wins over the default."""
         attach("LSH0805241")
 
-        slm = HamamatsuUSB(gpu=False, settle_time_s=0, name="slm_759")
+        slm = Hamamatsu(backend="usb", gpu=False, settle_time_s=0, name="slm_759")
 
         assert (slm.name, slm.serial_number) == ("slm_759", "LSH0805241")
 
@@ -1378,7 +1384,7 @@ class TestHamamatsuUSB:
         attach("LSH0805241", "LSH0912345")
 
         with pytest.raises(RuntimeError, match=r"Could not find '999'.*LSH0805241.*LSH0912345"):
-            HamamatsuUSB(serial_number="999", gpu=False)
+            Hamamatsu(backend="usb", serial_number="999", gpu=False)
 
         assert fake_usb.released.count(("release", 0)) == len(fake_usb.claimed)
 
@@ -1387,7 +1393,7 @@ class TestHamamatsuUSB:
         attach("LSH0805241", "LSH0805242")
 
         with pytest.raises(RuntimeError, match="several matches"):
-            HamamatsuUSB(serial_number="LSH08052", gpu=False)
+            Hamamatsu(backend="usb", serial_number="LSH08052", gpu=False)
 
     def test_serial_unavailable_without_sd_card(self, attach, subtests):
         """Without an SD card the serial is None, and asking for one raises."""
@@ -1395,21 +1401,21 @@ class TestHamamatsuUSB:
         unit.regs[0x242] = 0
 
         with subtests.test("not requested"):
-            slm = HamamatsuUSB(gpu=False, settle_time_s=0)
+            slm = Hamamatsu(backend="usb", gpu=False, settle_time_s=0)
 
             assert slm.serial_number is None
 
             slm.close()
 
         with subtests.test("requested"), pytest.raises(RuntimeError, match="serial unreadable"):
-            HamamatsuUSB(serial_number="0805241", gpu=False)
+            Hamamatsu(backend="usb", serial_number="0805241", gpu=False)
 
     def test_select_by_address(self, attach, subtests):
         """``device=(bus, address)`` picks the unit at that address."""
         units = attach("LSH0805241", "LSH0912345")
 
         with subtests.test("second unit"):
-            slm = HamamatsuUSB(device=(1, 5), gpu=False, settle_time_s=0)
+            slm = Hamamatsu(backend="usb", device=(1, 5), gpu=False, settle_time_s=0)
 
             assert slm.serial_number == "LSH0912345"
             assert ddr_write_slots(units[0]) == []
@@ -1417,7 +1423,7 @@ class TestHamamatsuUSB:
             slm.close()
 
         with subtests.test("no unit there"), pytest.raises(RuntimeError, match="bus 2 address 5"):
-            HamamatsuUSB(device=(2, 5), gpu=False)
+            Hamamatsu(backend="usb", device=(2, 5), gpu=False)
 
     def test_temperature(self, open_slm):
         """Registers 0x22C and 0x234 convert to degrees Celsius."""
@@ -1446,7 +1452,7 @@ class TestHamamatsuUSB:
         fake_usb.core.find = lambda **kwargs: list(units)
 
         with subtests.test("both readable"):
-            assert HamamatsuUSB.info(verbose=False) == [
+            assert Hamamatsu.info(verbose=False, backend="usb") == [
                 (1, 4, "LSH0805241"),
                 (1, 5, "LSH0912345"),
             ]
@@ -1459,7 +1465,10 @@ class TestHamamatsuUSB:
         fake_usb.util.claim_interface = claim
 
         with subtests.test("one busy"):
-            assert HamamatsuUSB.info(verbose=False) == [(1, 4, "LSH0805241"), (1, 5, None)]
+            assert Hamamatsu.info(verbose=False, backend="usb") == [
+                (1, 4, "LSH0805241"),
+                (1, 5, None),
+            ]
 
         with subtests.test("everything is released"):
             assert fake_usb.released.count(("release", 0)) == len(fake_usb.claimed)
@@ -1469,16 +1478,16 @@ class TestHamamatsuUSB:
         """Verbose ``info`` prints one line per unit."""
         fake_usb.core.find = lambda **kwargs: [FakeUnit(serial="LSH0805241")]
 
-        HamamatsuUSB.info()
+        Hamamatsu.info(backend="usb")
 
         assert "LSH0805241" in capsys.readouterr().out
 
     def test_info_without_pyusb(self, monkeypatch):
         """Without pyusb, ``info`` raises an ImportError with the install command."""
-        monkeypatch.setattr(hamamatsu_usb, "usb", None)
+        monkeypatch.setattr(_usb_driver, "usb", None)
 
         with pytest.raises(ImportError, match="pip install pyusb"):
-            HamamatsuUSB.info(verbose=False)
+            Hamamatsu.info(verbose=False, backend="usb")
 
 
 hardware = pytest.mark.skipif(
@@ -1495,7 +1504,7 @@ def open_unit(**kwargs):
     """Open the attached SLM without settle time."""
     kwargs.setdefault("settle_time_s", 0)
     kwargs.setdefault("gpu", False)
-    return HamamatsuUSB(**kwargs)
+    return Hamamatsu(backend="usb", **kwargs)
 
 
 def park(slm):
@@ -1558,7 +1567,7 @@ class TestHamamatsuUSBHardware:
 
     def test_open(self):
         """The SLM opens with the right shape, bit depth and serial, and ``info`` lists it."""
-        listed = HamamatsuUSB.info(verbose=False)
+        listed = Hamamatsu.info(verbose=False, backend="usb")
         slm = open_unit()
         try:
             assert slm.shape == (1024, 1272)
