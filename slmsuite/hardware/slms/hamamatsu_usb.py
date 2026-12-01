@@ -725,6 +725,223 @@ def _open_device(serial_number=None, device=None):
     return _claim(matches[0])
 
 
+class _HamamatsuUSBDriver:
+    """
+    Private driver for one controller: the open sequence, frame memory and status registers.
+
+    It has the same public methods as ``_HamamatsuDLLDriver``. Constructing it makes no USB
+    traffic; :meth:`open` claims the device.
+
+    Attributes
+    ----------
+    serial_number : str OR None
+        Serial number of the opened device, ``None`` if its SD card is not ready.
+    resolution : (int, int) OR None
+        ``(width, height)`` of the frames, read from the controller by :meth:`open`.
+    slots : int OR None
+        Number of frame-memory slots, set by :meth:`open`.
+    """
+
+    def __init__(self, serial_number=None, device=None):
+        self._requested = (serial_number, device)
+        self._open = False
+        self.serial_number = None
+        self.resolution = None
+        self.slots = None
+        self._transport = None
+        self._controller = None
+
+    def open(self):
+        """
+        Claim the device, check that it is in USB mode, and read its geometry.
+
+        Raises
+        ------
+        ImportError
+            If pyusb is not installed.
+        RuntimeError
+            If the driver is already open, no unique device is found, usb-storage is bound,
+            the user lacks permission, the interface is in use, or the device is in DVI mode.
+            The interface is released, except when the driver is already open.
+        """
+        if self._open:
+            raise RuntimeError("Failed to open the Hamamatsu SLM: it is already open.")
+        self._transport = _BulkOnlyTransport(_open_device(*self._requested))
+        try:
+            self._controller = _Controller(self._transport)
+            self.serial_number = self._controller.serial_number()
+            logger.debug(
+                "Firmware version %r.",
+                self._controller.version().split(b"\0", 1)[0].decode(errors="replace"),
+            )
+            if not self._controller.is_usb_mode():
+                raise RuntimeError(
+                    "The Hamamatsu SLM is in DVI mode. Switch it to USB/trigger mode with "
+                    "Hamamatsu's software, or use ScreenMirrored to drive it over DVI."
+                )
+            geometry = self._controller.geometry()
+            self.resolution = (geometry.width, geometry.height)
+            self.slots = geometry.slots
+            self._open = True
+        except BaseException:
+            self.close()
+            raise
+
+    def _get_controller(self):
+        """The controller, or a RuntimeError if the driver is not open."""
+        if self._controller is None:
+            raise RuntimeError("Failed to access the Hamamatsu SLM: it is closed.")
+        return self._controller
+
+    def write_slot(self, display, slot_number):
+        """
+        Write a frame to a frame-memory slot.
+
+        Parameters
+        ----------
+        display : numpy.ndarray
+            ``uint8`` array of shape ``(height, width)``.
+        slot_number : int
+            Frame-memory slot to write.
+        """
+        self._get_controller().write_slot(slot_number, display)
+
+    def read_slot(self, slot_number):
+        """
+        Read a frame-memory slot back.
+
+        Parameters
+        ----------
+        slot_number : int
+            Frame-memory slot to read.
+
+        Returns
+        -------
+        numpy.ndarray
+            The frame as a ``uint8`` array of shape ``(height, width)``.
+        """
+        return self._get_controller().read_slot(slot_number)
+
+    def display_slot(self, slot_number):
+        """
+        Show the frame in a frame-memory slot.
+
+        Parameters
+        ----------
+        slot_number : int
+            Frame-memory slot to display.
+        """
+        self._get_controller().display_slot(slot_number)
+
+    def displayed_slot(self):
+        """
+        The displayed slot, read from the controller.
+
+        Returns
+        -------
+        int OR None
+            The slot, or ``None`` if the display does not show the start of a slot.
+        """
+        return self._get_controller().displayed_slot()
+
+    def read_display(self):
+        """
+        Read the displayed frame.
+
+        Returns
+        -------
+        numpy.ndarray
+            The frame as a ``uint8`` array of shape ``(height, width)``.
+
+        Raises
+        ------
+        RuntimeError
+            If the display address does not point at the start of a slot.
+        """
+        slot = self.displayed_slot()
+        if slot is None:
+            raise RuntimeError("Failed to read the display: it does not show a whole slot.")
+        return self.read_slot(slot)
+
+    def temperature(self):
+        """
+        Read the temperatures of the head and the controller.
+
+        Returns
+        -------
+        (float, float)
+            ``(head_temperature, controller_temperature)`` in degrees Celsius.
+        """
+        controller = self._get_controller()
+        head = controller.read_word(WORD_HEAD_TEMPERATURE) / 256
+        electronics = controller.read_word(WORD_CONTROLLER_TEMPERATURE)
+        return (head, electronics * 503.975 / 4096 - 273.15)
+
+    def led_status(self):
+        """
+        Read the LED status register.
+
+        Returns
+        -------
+        int
+            The raw 16-bit register word.
+        """
+        return self._get_controller().read_word(WORD_LED)
+
+    def io_status(self):
+        """
+        Read the IO status register.
+
+        Returns
+        -------
+        int
+            The raw 16-bit register word.
+        """
+        return self._get_controller().read_word(WORD_IO)
+
+    @staticmethod
+    def list_devices(verbose=True):
+        """
+        List the attached controllers and their serial numbers.
+
+        Each device is opened briefly to read its serial number, so a device that another
+        process or instance holds, or whose SD card is not ready, is listed with serial
+        ``None``. Nothing is raised for these devices.
+
+        Parameters
+        ----------
+        verbose : bool
+            Whether to print one line per device.
+
+        Returns
+        -------
+        list of (int, int, str OR None)
+            The USB bus, address and serial number of each device.
+
+        Raises
+        ------
+        ImportError
+            If pyusb is not installed.
+        RuntimeError
+            If libusb is missing.
+        """
+        devices = _find_devices()
+        listing = [(dev.bus, dev.address, _probe_serial(dev)) for dev in devices]
+        if verbose:
+            for bus, address, serial in listing:
+                print(f"bus {bus} address {address}: {serial}")
+        return listing
+
+    def close(self):
+        """Release the USB interface. Safe to call repeatedly, and after a failed ``open``."""
+        transport = self._transport
+        self._transport = None
+        self._controller = None
+        self._open = False
+        if transport is not None:
+            transport.close()
+
+
 class HamamatsuUSB(SLM):
     """
     Hamamatsu LCOS-SLM X15213 on Linux, driven over USB without the vendor DLL.
@@ -814,47 +1031,36 @@ class HamamatsuUSB(SLM):
             If ``resolution`` or ``buffer_slots`` do not fit the device.
         """
         self.serial_number = None
-        self._controller = None
         self._slot_cache = {}
         self._scratch = None
-        self._transport = _BulkOnlyTransport(_open_device(serial_number, device))
+        self._driver = _HamamatsuUSBDriver(serial_number, device)
+        self._driver.open()
         try:
-            self._controller = _Controller(self._transport)
-            self.serial_number = self._controller.serial_number()
-            logger.debug(
-                "Firmware version %r.",
-                self._controller.version().split(b"\0", 1)[0].decode(errors="replace"),
-            )
-            if not self._controller.is_usb_mode():
-                raise RuntimeError(
-                    "The Hamamatsu SLM is in DVI mode. Switch it to USB/trigger mode with "
-                    "Hamamatsu's software, or use ScreenMirrored to drive it over DVI."
-                )
-            geometry = self._controller.geometry()
+            self.serial_number = self._driver.serial_number
+            (width, height) = self._driver.resolution
             if verbose:
                 logger.info(
                     "Opened the Hamamatsu SLM %s, %dx%d with %d frame slots.",
                     self.serial_number,
-                    geometry.width,
-                    geometry.height,
-                    geometry.slots,
+                    width,
+                    height,
+                    self._driver.slots,
                 )
-            if resolution is not None and tuple(resolution) != (geometry.width, geometry.height):
+            if resolution is not None and tuple(resolution) != (width, height):
                 raise ValueError(
-                    f"Invalid resolution {tuple(resolution)}, the device is "
-                    f"{(geometry.width, geometry.height)}."
+                    f"Invalid resolution {tuple(resolution)}, the device is {(width, height)}."
                 )
             self.buffer_slots = tuple(operator.index(slot) for slot in buffer_slots)
             if len(set(self.buffer_slots)) < 2 or not all(
-                0 <= slot < geometry.slots for slot in self.buffer_slots
+                0 <= slot < self._driver.slots for slot in self.buffer_slots
             ):
                 raise ValueError(
                     f"Invalid buffer_slots {self.buffer_slots}, expected at least two distinct "
-                    f"slots in 0..{geometry.slots - 1}."
+                    f"slots in 0..{self._driver.slots - 1}."
                 )
             kwargs.setdefault("name", "Hamamatsu")
             super().__init__(
-                resolution=(geometry.width, geometry.height),
+                resolution=(width, height),
                 bitdepth=8,
                 wav_um=wav_um,
                 pitch_um=pitch_um,
@@ -881,13 +1087,13 @@ class HamamatsuUSB(SLM):
             displayed is written, which avoids tearing. If a slot is given and it is the
             displayed one, the panel can show a partly updated frame during the write.
         """
-        controller = self._get_controller()
+        driver = self._get_driver()
         if slot_number is None:
-            displayed = controller.displayed_slot()
+            displayed = driver.displayed_slot()
             slot_number = next(slot for slot in self.buffer_slots if slot != displayed)
         frame = as_numpy(display)
         self._write_frame(slot_number, frame)
-        controller.display_slot(slot_number)
+        driver.display_slot(slot_number)
 
     def _write_frame(self, slot, frame):
         """
@@ -896,18 +1102,19 @@ class HamamatsuUSB(SLM):
         The entry is dropped first, so a write that fails partway leaves no stale frame.
         """
         cached = self._slot_cache.pop(slot, None)
-        self._get_controller().write_slot(slot, frame)
+        self._get_driver().write_slot(frame, slot)
         if cached is None or cached.shape != frame.shape:
             cached = frame.copy()
         else:
             np.copyto(cached, frame)
         self._slot_cache[slot] = cached
 
-    def _get_controller(self):
-        """The controller, or a RuntimeError if the SLM is closed."""
-        if self._controller is None:
+    def _get_driver(self):
+        """The driver, or a RuntimeError if the SLM is closed."""
+        driver = getattr(self, "_driver", None)
+        if driver is None:
             raise RuntimeError("Failed to access the Hamamatsu SLM: it is closed.")
-        return self._controller
+        return driver
 
     def preload(self, phase, slot_number, phase_correct=None):
         """
@@ -935,16 +1142,16 @@ class HamamatsuUSB(SLM):
             If the slot is outside the frame memory, in :attr:`buffer_slots`, or displayed.
             Nothing is written.
         """
-        controller = self._get_controller()
+        driver = self._get_driver()
         slot_number = operator.index(slot_number)
-        slots = controller.geometry().slots
+        slots = driver.slots
         if not 0 <= slot_number < slots:
             raise ValueError(f"Invalid slot {slot_number}, expected 0..{slots - 1}.")
         if slot_number in self.buffer_slots:
             raise ValueError(
                 f"Invalid slot {slot_number}: it is one of the buffer slots {self.buffer_slots}."
             )
-        if slot_number == controller.displayed_slot():
+        if slot_number == driver.displayed_slot():
             raise ValueError(f"Invalid slot {slot_number}: it is the displayed slot.")
         (phase_state, display_state) = (self.phase, self.display)
         if self._scratch is None:
@@ -983,14 +1190,14 @@ class HamamatsuUSB(SLM):
         ValueError
             If the slot is outside the frame memory.
         """
-        controller = self._get_controller()
+        driver = self._get_driver()
         slot_number = operator.index(slot_number)
         frame = self._slot_cache.get(slot_number)
         if frame is None:
             logger.info("Reading slot %d back from the Hamamatsu SLM (cache miss).", slot_number)
-            frame = controller.read_slot(slot_number)
+            frame = driver.read_slot(slot_number)
             self._slot_cache[slot_number] = frame
-        controller.display_slot(slot_number)
+        driver.display_slot(slot_number)
         xp = self.xp
         xp.copyto(self.display, as_backend(frame, xp))
         table = self._gray2phase(xp.arange(self.bitresolution))
@@ -1012,11 +1219,7 @@ class HamamatsuUSB(SLM):
         RuntimeError
             If the display address does not point at the start of a slot.
         """
-        controller = self._get_controller()
-        slot = controller.displayed_slot()
-        if slot is None:
-            raise RuntimeError("Failed to read the display: it does not show a whole slot.")
-        return controller.read_slot(slot)
+        return self._get_driver().read_display()
 
     def get_temperature(self):
         """
@@ -1027,10 +1230,7 @@ class HamamatsuUSB(SLM):
         (float, float)
             ``(head_temperature, controller_temperature)`` in degrees Celsius.
         """
-        controller = self._get_controller()
-        head = controller.read_word(WORD_HEAD_TEMPERATURE) / 256
-        electronics = controller.read_word(WORD_CONTROLLER_TEMPERATURE)
-        return (head, electronics * 503.975 / 4096 - 273.15)
+        return self._get_driver().temperature()
 
     def get_led_status(self):
         """
@@ -1042,7 +1242,7 @@ class HamamatsuUSB(SLM):
             The raw 16-bit register word. Unlike :meth:`.Hamamatsu.get_led_status`, this is
             not a list.
         """
-        return self._get_controller().read_word(WORD_LED)
+        return self._get_driver().led_status()
 
     def get_io_status(self):
         """
@@ -1053,7 +1253,7 @@ class HamamatsuUSB(SLM):
         int
             The raw 16-bit register word.
         """
-        return self._get_controller().read_word(WORD_IO)
+        return self._get_driver().io_status()
 
     @staticmethod
     def info(verbose=True):
@@ -1082,19 +1282,13 @@ class HamamatsuUSB(SLM):
         RuntimeError
             If libusb is missing.
         """
-        devices = _find_devices()
-        listing = [(dev.bus, dev.address, _probe_serial(dev)) for dev in devices]
-        if verbose:
-            for bus, address, serial in listing:
-                print(f"bus {bus} address {address}: {serial}")
-        return listing
+        return _HamamatsuUSBDriver.list_devices(verbose)
 
     def close(self):
         """Release the USB interface. Safe to call repeatedly, and on a failed ``__init__``."""
-        transport = getattr(self, "_transport", None)
-        self._transport = None
-        self._controller = None
+        driver = getattr(self, "_driver", None)
+        self._driver = None
         self._slot_cache = {}
         self._scratch = None
-        if transport is not None:
-            transport.close()
+        if driver is not None:
+            driver.close()

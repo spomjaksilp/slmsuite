@@ -97,8 +97,8 @@ class Hamamatsu(SLM):
             warnings.warn(
                 "verbose is ignored; set the log level with slmsuite.configure_logging()."
             )
-        self._driver = _HamamatsuDLLDriver()
-        self._driver.open(serial_number)
+        self._driver = _HamamatsuDLLDriver(serial_number, resolution)
+        self._driver.open()
         self.board_id = self._driver.board_id
         self.serial_number = self._driver.serial_number
 
@@ -152,7 +152,7 @@ class Hamamatsu(SLM):
         r"""
         Reads the current displayed pattern from the SLM.
         """
-        return self._driver.read_display(self.shape)
+        return self._driver.read_display()
 
     def close(self) -> None:
         """

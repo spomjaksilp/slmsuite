@@ -30,6 +30,7 @@ logger = make_logger(__name__)
 _LIBRARY_NAME = "hpkSLMdaLV.dll"
 _N_LED = 10
 _SERIAL_SIZE = 11
+_SLOTS = {(1272, 1024): 819, (792, 600): 2235}
 
 
 def _dll_search_dirs() -> list[str]:
@@ -78,28 +79,47 @@ class _HamamatsuDLLDriver:
 
     Constructing the driver makes no DLL call; the library loads in :meth:`open`.
 
+    Parameters
+    ----------
+    serial_number : str OR None
+        Serial number to require. ``None`` accepts any device.
+    resolution : (int, int)
+        ``(width, height)`` of the frames. The DLL cannot report it. Resolutions other than
+        1272x1024 and 792x600 are assumed to have 819 slots, with a warning.
+
     Attributes
     ----------
     board_id : int
         Board ID of the opened device.
     serial_number : str
         Head serial number of the opened device.
+    resolution : (int, int)
+        ``(width, height)`` of the frames, as given to the constructor.
+    slots : int
+        Number of frame-memory slots: 819 for 1272x1024 and 2235 for 792x600.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self, serial_number: str | None = None, resolution: tuple[int, int] = (1272, 1024)
+    ) -> None:
         self.board_id = 0
         self.serial_number = ""
+        self._requested = serial_number
+        self.resolution = (int(resolution[0]), int(resolution[1]))
+        if self.resolution not in _SLOTS:
+            logger.warning(
+                "Unknown Hamamatsu resolution %s; assuming %d frame slots.",
+                self.resolution,
+                _SLOTS[(1272, 1024)],
+            )
+        self.slots = _SLOTS.get(self.resolution, _SLOTS[(1272, 1024)])
+        self._displayed = None
         self._lib = None
         self._open = False
 
-    def open(self, serial_number: str | None = None) -> None:
+    def open(self) -> None:
         """
         Open the first device, check its serial number, and force USB/Trigger mode.
-
-        Parameters
-        ----------
-        serial_number : str OR None
-            Serial number to require. ``None`` accepts any device.
 
         Raises
         ------
@@ -109,6 +129,8 @@ class _HamamatsuDLLDriver:
             If no device is found, the serial number does not match, or the mode is unknown.
         """
         self._lib = _load_library()
+        self._displayed = None
+        serial_number = self._requested
         logger.debug("Initializing Hamamatsu SDK...")
         open_dev = self._lib.Open_Dev
         open_dev.argtypes = [c_uint8 * 1, c_int32]
@@ -223,15 +245,70 @@ class _HamamatsuDLLDriver:
         change_slot.argtypes = [c_uint8, c_uint32]
         if change_slot(self.board_id, slot_number) != 1:
             raise RuntimeError("Failed to change the display slot for Hamamatsu SLM.")
+        self._displayed = slot_number
 
-    def read_display(self, shape: tuple[int, int]) -> np.ndarray:
+    def displayed_slot(self) -> int | None:
         """
-        Read the displayed frame.
+        The slot shown by the last :meth:`display_slot` call of this instance.
+
+        The DLL cannot report the displayed slot, so this is tracked on the host.
+
+        Returns
+        -------
+        int OR None
+            The slot. ``None`` means that it is not known to this instance yet: nothing
+            was displayed since the object was opened, and a reconnect forgets the slot
+            until the next :meth:`display_slot`. This differs from the USB driver, where
+            ``None`` means that the display does not show the start of a slot.
+        """
+        return self._displayed
+
+    def read_slot(self, slot_number: int) -> np.ndarray:
+        """
+        Read a frame-memory slot back.
 
         Parameters
         ----------
-        shape : (int, int)
-            ``(height, width)`` of the frame.
+        slot_number : int
+            Frame-memory slot to read.
+
+        Returns
+        -------
+        numpy.ndarray
+            The frame as a ``uint8`` array of shape ``(height, width)``.
+
+        Raises
+        ------
+        RuntimeError
+            If the DLL call fails.
+        """
+        (width, height) = self.resolution
+        frame = np.zeros((height, width), dtype=np.uint8)
+        array_size = int(height * width)
+        check_slot = self._lib.Check_FMem_Slot
+        check_slot.argtypes = [
+            c_uint8,
+            c_uint32,
+            c_uint32,
+            c_uint32,
+            c_uint32,
+            c_uint8 * array_size,
+        ]
+        v = check_slot(
+            self.board_id,
+            array_size,
+            width,
+            height,
+            slot_number,
+            frame.ctypes.data_as(POINTER(c_uint8 * array_size)).contents,
+        )
+        if v != 1:
+            raise RuntimeError(f"Failed to read slot {slot_number} of Hamamatsu SLM.")
+        return frame
+
+    def read_display(self) -> np.ndarray:
+        """
+        Read the displayed frame.
 
         Returns
         -------
@@ -243,15 +320,16 @@ class _HamamatsuDLLDriver:
         RuntimeError
             If the DLL call fails.
         """
-        display = np.zeros(shape, dtype=np.uint8)
-        array_size = int(shape[0] * shape[1])
+        (width, height) = self.resolution
+        display = np.zeros((height, width), dtype=np.uint8)
+        array_size = int(height * width)
         get_display = self._lib.Check_Disp_IMG
         get_display.argtypes = [c_uint8, c_int32, c_uint32, c_uint32, c_uint8 * array_size]
         v = get_display(
             self.board_id,
             array_size,
-            shape[1],
-            shape[0],
+            width,
+            height,
             display.ctypes.data_as(POINTER(c_uint8 * array_size)).contents,
         )
         if v != 1:
@@ -302,6 +380,29 @@ class _HamamatsuDLLDriver:
         if v != 1:
             raise RuntimeError(f"Could not check Hamamatsu LED status (error={v}).")
         return list(led_status)
+
+    def io_status(self) -> int:
+        """
+        Read the IO status. Not available on the DLL backend yet.
+
+        Raises
+        ------
+        NotImplementedError
+            Always.
+        """
+        raise NotImplementedError("io_status is not implemented for the Hamamatsu DLL backend.")
+
+    @staticmethod
+    def list_devices(verbose: bool = True) -> list[tuple[int, int, str | None]]:
+        """
+        List attached devices. Only the USB backend can do this.
+
+        Raises
+        ------
+        NotImplementedError
+            Always.
+        """
+        raise NotImplementedError("Listing devices is only available for the USB backend.")
 
     def close(self) -> None:
         """

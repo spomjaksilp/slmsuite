@@ -3,6 +3,7 @@ Unit tests for the Hamamatsu DLL backend, run against a fake ctypes library.
 """
 
 import ctypes
+import inspect
 import os
 import subprocess
 import sys
@@ -13,6 +14,7 @@ import pytest
 
 from slmsuite.hardware.slms.hamamatsu import Hamamatsu, _dll_driver
 from slmsuite.hardware.slms.hamamatsu._dll_driver import _dll_search_dirs, _HamamatsuDLLDriver
+from slmsuite.hardware.slms.hamamatsu_usb import _HamamatsuUSBDriver
 
 BOARD_ID = 3
 SHAPE = (1024, 1272)
@@ -87,6 +89,7 @@ class FakeDLL:
             "Write_FMemArray": self._write_fmemarray,
             "Change_DispSlot": self._change_dispslot,
             "Check_Disp_IMG": self._check_disp_img,
+            "Check_FMem_Slot": self._check_fmem_slot,
             "Check_Temp": self._check_temp,
             "Check_LED": self._check_led,
         }.items():
@@ -120,6 +123,9 @@ class FakeDLL:
     def _check_disp_img(self, board_id, size, x, y, array):
         ctypes.memmove(array, self.memory[self.displayed], size)
 
+    def _check_fmem_slot(self, board_id, size, x, y, slot, array):
+        ctypes.memmove(array, self.memory[slot], size)
+
     def _check_temp(self, board_id, head, controller):
         head.value = 25.5
         controller.value = 31.25
@@ -138,6 +144,99 @@ def dll(monkeypatch):
 
 def _pattern():
     return np.arange(SIZE, dtype=np.uint8).reshape(SHAPE)
+
+
+class TestDLLDriverInterface:
+    def test_dll_read_slot(self, dll):
+        driver = _HamamatsuDLLDriver()
+        driver.open()
+        frame = _pattern()
+        driver.write_slot(frame, 4)
+
+        read = driver.read_slot(4)
+
+        assert np.array_equal(read, frame)
+        assert dll.args("Check_FMem_Slot") == [(BOARD_ID, SIZE, SHAPE[1], SHAPE[0], 4, ARRAY)]
+        assert dll.Check_FMem_Slot.argtypes == [
+            c_uint8,
+            c_uint32,
+            c_uint32,
+            c_uint32,
+            c_uint32,
+            c_uint8 * SIZE,
+        ]
+
+    def test_dll_read_slot_failure_raises(self, dll):
+        driver = _HamamatsuDLLDriver()
+        driver.open()
+        dll.failing.add("Check_FMem_Slot")
+
+        with pytest.raises(RuntimeError, match="Failed to read slot"):
+            driver.read_slot(4)
+
+    def test_dll_displayed_slot_is_tracked_on_the_host(self, dll):
+        driver = _HamamatsuDLLDriver()
+        driver.open()
+
+        before = driver.displayed_slot()
+        driver.display_slot(7)
+        after = driver.displayed_slot()
+
+        assert (before, after) == (None, 7)
+        assert "Check_Disp_IMG" not in dll.names()
+
+    @pytest.mark.parametrize(
+        ("resolution", "slots"), [((1272, 1024), 819), ((792, 600), 2235), ((640, 480), 819)]
+    )
+    def test_dll_driver_geometry(self, resolution, slots):
+        driver = _HamamatsuDLLDriver(resolution=resolution)
+
+        assert (driver.resolution, driver.slots) == (resolution, slots)
+
+    def test_dll_read_display_uses_resolution(self, dll):
+        driver = _HamamatsuDLLDriver()
+        driver.open()
+        frame = _pattern()
+        driver.write_slot(frame, 2)
+        driver.display_slot(2)
+
+        assert np.array_equal(driver.read_display(), frame)
+
+    def test_dll_io_status_is_not_implemented_yet(self, dll):
+        driver = _HamamatsuDLLDriver()
+        driver.open()
+
+        with pytest.raises(NotImplementedError, match="io_status"):
+            driver.io_status()
+
+    def test_dll_list_devices_is_usb_only(self):
+        with pytest.raises(NotImplementedError, match="USB"):
+            _HamamatsuDLLDriver.list_devices()
+
+    def test_drivers_share_interface(self):
+        def public(cls):
+            return {name for name in vars(cls) if not name.startswith("_")}
+
+        def parameters(cls, name):
+            signature = inspect.signature(getattr(cls, name))
+            return [(p.name, p.default) for p in signature.parameters.values()]
+
+        names = public(_HamamatsuDLLDriver)
+
+        assert names == public(_HamamatsuUSBDriver)
+        assert {"open", "read_slot", "displayed_slot", "io_status", "list_devices"} <= names
+        for name in sorted(names):
+            assert parameters(_HamamatsuDLLDriver, name) == parameters(_HamamatsuUSBDriver, name)
+
+    def test_dll_driver_attributes(self, dll):
+        driver = _HamamatsuDLLDriver()
+        driver.open()
+
+        assert (driver.serial_number, driver.resolution, driver.slots) == (
+            "X15213-02",
+            (1272, 1024),
+            819,
+        )
 
 
 class TestHamamatsuDLL:
@@ -212,10 +311,10 @@ class TestHamamatsuDLL:
         assert dll.args("Close_Dev")[0] == (ARRAY, 1)
 
     def test_driver_open_closes_device_on_serial_mismatch(self, dll):
-        driver = _HamamatsuDLLDriver()
+        driver = _HamamatsuDLLDriver("OTHER")
 
         with pytest.raises(RuntimeError, match="Could not find 'OTHER'"):
-            driver.open("OTHER")
+            driver.open()
 
         assert dll.names().count("Close_Dev") == 1
 

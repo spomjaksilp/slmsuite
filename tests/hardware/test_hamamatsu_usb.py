@@ -22,6 +22,7 @@ from slmsuite.hardware.slms.hamamatsu_usb import (
     _cdb,
     _Controller,
     _Geometry,
+    _HamamatsuUSBDriver,
 )
 
 EP_OUT = 0x01
@@ -827,7 +828,7 @@ class TestHamamatsuUSB:
             assert np.array_equal(slm.get_display(), slm.display)
 
         with subtests.test("the other slot still holds the previous frame"):
-            assert np.array_equal(slm._controller.read_slot(0), frames[0])
+            assert np.array_equal(slm._driver.read_slot(0), frames[0])
 
     def test_custom_buffer_slots(self, open_slm):
         """The default writes alternate between the requested slots."""
@@ -849,13 +850,13 @@ class TestHamamatsuUSB:
 
         with subtests.test("slot 4 is written and displayed"):
             assert ddr_write_slots(device, start) == [4]
-            assert slm._controller.displayed_slot() == 4
+            assert slm._driver.displayed_slot() == 4
             assert np.array_equal(slm.get_display(), explicit)
 
         with subtests.test("the next default write goes to the first buffer slot"):
             slm.set_phase(random_frame(4))
             assert ddr_write_slots(device, start) == [4, 0]
-            assert slm._controller.displayed_slot() == 0
+            assert slm._driver.displayed_slot() == 0
 
     def test_set_slot_number(self, open_slm):
         """Switching slots shows the frame that was written to that slot."""
@@ -896,10 +897,10 @@ class TestHamamatsuUSB:
             assert np.array_equal(slm.display, display)
 
         with subtests.test("the bytes equal the ones set_phase writes"):
-            preloaded = slm._controller.read_slot(5)
+            preloaded = slm._driver.read_slot(5)
             slm.set_phase(phase, slot_number=6)
             assert np.array_equal(preloaded, slm.display)
-            assert np.array_equal(slm._controller.read_slot(6), preloaded)
+            assert np.array_equal(slm._driver.read_slot(6), preloaded)
 
     def test_preload_phase_correct(self, open_slm, subtests):
         """``phase_correct`` adds the source phase, and defaults to the SLM's setting."""
@@ -912,7 +913,7 @@ class TestHamamatsuUSB:
         slm.preload(phase, 6)
         slm.set_phase(phase, slot_number=7, phase_correct=True)
         slm.set_phase(phase, slot_number=8, phase_correct=False)
-        read = slm._controller.read_slot
+        read = slm._driver.read_slot
 
         with subtests.test("phase_correct=True"):
             assert np.array_equal(read(4), read(7))
@@ -933,7 +934,7 @@ class TestHamamatsuUSB:
 
         slm.preload(frame, 5)
 
-        assert np.array_equal(slm._controller.read_slot(5), frame)
+        assert np.array_equal(slm._driver.read_slot(5), frame)
 
     @pytest.mark.parametrize("slot", [0, 1, 819, -1])
     def test_preload_refuses_slots(self, open_slm, slot):
@@ -981,7 +982,7 @@ class TestHamamatsuUSB:
         def fail(*args):
             raise RuntimeError("boom")
 
-        monkeypatch.setattr(slm._controller, "write_ddr", fail)
+        monkeypatch.setattr(slm._driver._controller, "write_ddr", fail)
         write = {
             "preload": lambda: slm.preload(random_frame(31), 6),
             "set_phase": lambda: slm.set_phase(random_frame(31), slot_number=6),
@@ -1006,7 +1007,7 @@ class TestHamamatsuUSB:
 
         assert set(ddr_write_slots(device, start)[3:]) == {0, 1}
         for slot, frame in frames.items():
-            assert np.array_equal(slm._controller.read_slot(slot), frame)
+            assert np.array_equal(slm._driver.read_slot(slot), frame)
 
     def test_set_slot_number_updates_state(self, open_slm, subtests):
         """Switching to a preloaded slot sets ``display`` and the realized ``phase``."""
@@ -1014,12 +1015,12 @@ class TestHamamatsuUSB:
         phase = np.random.default_rng(10).random(slm.shape) * 2 * np.pi
         slm.preload(phase, 5)
         slm.set_phase(random_frame(11))
-        expected = slm._gray2phase(np.arange(slm.bitresolution))[slm._controller.read_slot(5)]
+        expected = slm._gray2phase(np.arange(slm.bitresolution))[slm._driver.read_slot(5)]
 
         slm.set_slot_number(5)
 
         with subtests.test("display is the frame"):
-            assert np.array_equal(slm.display, slm._controller.read_slot(5))
+            assert np.array_equal(slm.display, slm._driver.read_slot(5))
 
         with subtests.test("phase is the realized phase"):
             assert np.allclose(slm.phase, expected, atol=1e-5)
@@ -1049,8 +1050,8 @@ class TestHamamatsuUSB:
         writer.close()
         (slm, _) = open_slm(device=device)
         reads = []
-        read_slot = slm._controller.read_slot
-        slm._controller.read_slot = lambda slot: reads.append(slot) or read_slot(slot)
+        read_slot = slm._driver.read_slot
+        slm._driver.read_slot = lambda slot: reads.append(slot) or read_slot(slot)
 
         slm.set_slot_number(5)
         slm.set_slot_number(2)
@@ -1066,9 +1067,9 @@ class TestHamamatsuUSB:
     def test_explicit_slot_updates_cache(self, open_slm, subtests):
         """An explicit write refreshes the cache entry, in place, and a switch needs no read."""
         (slm, _) = open_slm()
-        read_slot = slm._controller.read_slot
+        read_slot = slm._driver.read_slot
         reads = []
-        slm._controller.read_slot = lambda slot: reads.append(slot) or read_slot(slot)
+        slm._driver.read_slot = lambda slot: reads.append(slot) or read_slot(slot)
         slm.set_phase(random_frame(14), slot_number=4)
         entry = slm._slot_cache[4]
         frame = random_frame(15)
@@ -1187,6 +1188,33 @@ class TestHamamatsuUSB:
             half = HamamatsuUSB.__new__(HamamatsuUSB)
             half.close()
             half.__del__()
+
+    def test_driver_attributes(self, fake_usb, devices):
+        device = FakeUnit()
+        devices.append(device)
+        fake_usb.core.find = lambda **kwargs: [device]
+        driver = _HamamatsuUSBDriver()
+
+        driver.open()
+
+        assert (driver.serial_number, driver.resolution, driver.slots) == (
+            "LSH0000000",
+            (1272, 1024),
+            819,
+        )
+        driver.close()
+
+    def test_driver_open_twice_raises(self, fake_usb, devices):
+        device = FakeUnit()
+        devices.append(device)
+        fake_usb.core.find = lambda **kwargs: [device]
+        driver = _HamamatsuUSBDriver()
+        driver.open()
+
+        with pytest.raises(RuntimeError, match="already open"):
+            driver.open()
+
+        driver.close()
 
     def test_no_device(self, fake_usb):
         """No attached unit raises with a hint about cable, power and permissions."""
@@ -1477,7 +1505,7 @@ def park(slm):
 
 def display_address(slm):
     """Register 0x44, the displayed word address, read through the controller."""
-    return slm._controller.read_register(0x44)
+    return slm._driver._controller.read_register(0x44)
 
 
 def median_ms(function):
