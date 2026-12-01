@@ -18,7 +18,11 @@ runtime directory:
 - hpkSLMdaLV.dll
 - hpkSLMda.dll
 
-These two files must be in the same directory.
+These two files must be in the same directory. The DLL is loaded on first use (when a
+:class:`.Hamamatsu` is constructed), not when this module is imported. It is looked up
+in the working directory, next to slmsuite's ``slms`` directory, and in this package
+directory. On Windows, ctypes also searches the directory of ``python.exe``; ``PATH``
+is not searched. A missing DLL raises :class:`ImportError`.
 
 Note
 ~~~~
@@ -30,57 +34,14 @@ Note
 Reading/writing data to a microSD card is currently unsupported.
 """
 
-import ctypes
-import os
 import warnings
-from ctypes import (
-    POINTER,
-    byref,
-    c_char,
-    c_double,
-    c_int,
-    c_int32,
-    c_uint8,
-    c_uint32,
-)
-
-import numpy as np
 
 from slmsuite._logging import make_logger
+from slmsuite.hardware.slms.hamamatsu._dll_driver import _HamamatsuDLLDriver
 from slmsuite.hardware.slms.slm import SLM
 from slmsuite.misc.xp import as_numpy
 
 logger = make_logger(__name__)
-
-
-def _dll_search_dirs() -> list[str]:
-    """
-    Directories searched for the vendor DLLs: the working directory, the parent
-    ``slms/`` directory (where installs from before this was a package keep the
-    DLLs), and this package directory.
-    """
-    package_dir = os.path.dirname(os.path.abspath(__file__))
-    return [os.getcwd(), os.path.dirname(package_dir), package_dir]
-
-
-try:
-    _libname = "hpkSLMdaLV.dll"
-
-    if hasattr(os, "add_dll_directory"):  # python >= 3.8
-        for _dir in _dll_search_dirs():
-            os.add_dll_directory(_dir)
-        Lcoslib = ctypes.WinDLL(_libname)
-    else:  # python < 3.8
-        os.environ["PATH"] = os.pathsep.join([*_dll_search_dirs(), os.environ["PATH"]])
-        Lcoslib = ctypes.windll.LoadLibrary(_libname)
-except Exception as e:
-    warnings.warn(
-        "Hamamatsu DLLs not installed; must be present in the runtime directory:\n"
-        "  - hpkSLMdaLV.dll\n  - hpkSLMda.dll\n"
-        "Install to use Hamamatsu SLMs.\n"
-        f"Original error: {e}"
-    )
-    Lcoslib = None
 
 
 class Hamamatsu(SLM):
@@ -132,50 +93,14 @@ class Hamamatsu(SLM):
             Ignored, with a warning. Use :func:`slmsuite.configure_logging()`
             to see the progress of initialization.
         """
-        # Search for one device.
         if verbose is not None:
             warnings.warn(
                 "verbose is ignored; set the log level with slmsuite.configure_logging()."
             )
-        logger.debug("Initializing Hamamatsu SDK...")
-        n_dev, board_ids = self._Open_Device(bID_size=1)
-        self.board_id = next(iter(board_ids))
-
-        if n_dev == 0:
-            raise RuntimeError("No Hamamatsu devices found!")
-
-        # Read the serial number of the device.
-        logger.debug("Looking for %s...", "SLM" if serial_number is None else repr(serial_number))
-
-        self.serial_number = self._Check_HeadSerial(board_id=self.board_id)
-
-        # Error if the desired serial number is not found.
-        if serial_number is not None:
-            if serial_number in self.serial_number or self.serial_number in serial_number:
-                pass
-            else:
-                self._Close_Device(board_ids, bID_size=1)
-                raise RuntimeError(
-                    f"Could not find '{serial_number}'. Found '{self.serial_number}'."
-                )
-
-        # Force the SLM to USB/Trigger mode.
-        try:
-            logger.debug("Checking SLM mode...")
-            mode = self._Mode_Check(board_id=self.board_id)
-
-            if mode == 0:
-                logger.debug("Found DVI mode; switching to USB and rebooting.")
-                self._Mode_Select(board_id=self.board_id, mode=1)
-
-                self._Reboot(board_id=self.board_id)
-            elif mode == 1:
-                logger.debug("Found USB mode.")
-            else:
-                raise RuntimeError(f"Unknown SLM mode {mode}.")
-        except Exception as e:
-            self._Close_Device(board_ids, bID_size=1)
-            raise e
+        self._driver = _HamamatsuDLLDriver()
+        self._driver.open(serial_number)
+        self.board_id = self._driver.board_id
+        self.serial_number = self._driver.serial_number
 
         # Use the superclass to construct the other variables.
         super().__init__(
@@ -207,33 +132,9 @@ class Hamamatsu(SLM):
             conform with eventual implementation of this feature in other SLMs.
         """
         display = as_numpy(display)  # The driver needs host memory.
-
-        array_size = int(self.shape[0] * self.shape[1])
-        write_fmemarray = Lcoslib.Write_FMemArray
-        write_fmemarray.argtypes = [
-            c_uint8,
-            c_uint8 * array_size,
-            c_int32,
-            c_uint32,
-            c_uint32,
-            c_uint32,
-        ]
-
-        # TODO: do python ints need to be converted explicitly to c_uint32?
-        v = write_fmemarray(
-            self.board_id,
-            display.ctypes.data_as(POINTER(c_uint8 * array_size)).contents,
-            array_size,
-            self.shape[1],
-            self.shape[0],
-            slot_number,
-        )
-
-        if v != 1:
-            raise RuntimeError("Failed to write to Hamamatsu SLM.")
-
+        self._driver.write_slot(display, slot_number)
         # TODO: is this necessary to call every frame?
-        self._Change_DispSlot(slot_number)
+        self._driver.display_slot(slot_number)
 
     def set_slot_number(self, slot_number=0):
         r"""
@@ -245,160 +146,21 @@ class Hamamatsu(SLM):
         slot_number : int
             The number of the frame memory slot. The default value is 0.
         """
-        self._Change_DispSlot(slot_number)
+        self._driver.display_slot(slot_number)
 
     def get_display(self):
         r"""
         Reads the current displayed pattern from the SLM.
         """
-        display = np.zeros(self.shape, dtype=np.uint8)
-        array_size = int(self.shape[0] * self.shape[1])
-
-        get_display = Lcoslib.Check_Disp_IMG
-        get_display.argtypes = [c_uint8, c_int32, c_uint32, c_uint32, c_uint8 * array_size]
-        v = get_display(
-            self.board_id,
-            array_size,
-            self.shape[1],
-            self.shape[0],
-            display.ctypes.data_as(POINTER(c_uint8 * array_size)).contents,
-        )
-
-        if v != 1:
-            raise RuntimeError("Failed to read from Hamamatsu SLM.")
-
-        return display
-
-    @staticmethod
-    def _Mode_Select(board_id, mode):
-        r"""
-        Sets the SLM to the desired mode.
-
-        Parameters
-        ----------
-        board_id : int
-            The ID of the SLM board.
-        mode : int
-            The desired mode of the SLM.
-
-            - ``0`` : DVI mode
-            - ``1`` : USB/Trigger mode
-        """
-        mode_select = Lcoslib.Mode_Select
-        mode_select.argtypes = [c_uint8, c_uint32]
-        v = mode_select(board_id, mode)
-
-        if v != 1:
-            raise RuntimeError("Failed to set Hamamatsu SLM mode.")
-
-    @staticmethod
-    def _Mode_Check(board_id):
-        r"""
-        Returns the current mode of the SLM.
-
-        Parameters
-        ----------
-        board_id : int
-            The ID of the SLM board.
-
-        Returns
-        -------
-        mode : int
-            The current mode of the SLM.
-
-            - ``0`` : DVI mode
-            - ``1`` : USB/Trigger mode
-        """
-        mode_check = Lcoslib.Mode_Check
-        mode_check.argtypes = [c_uint8, POINTER(c_uint32)]
-        mode = c_uint32(0)
-        v = mode_check(board_id, byref(mode))
-
-        if v != 1:
-            raise RuntimeError("Failed to read Hamamatsu SLM mode.")
-
-        return mode.value
-
-    @staticmethod
-    def _Reboot(board_id):
-        r"""
-        Allows to restart the controller board.
-        """
-        reboot = Lcoslib.Reboot
-        reboot.argtypes = [c_uint8]
-        reboot(board_id)
-
-    @staticmethod
-    def _Open_Device(bID_size=1):
-        r"""
-        Establishes the communication with all the LCOS-SLM controllers connected to the USB.
-
-        NB: make sure that the bID_list has the same length of the number of
-            connected devices to avoid problem with other functions.
-
-        Returns
-        -------
-        conn_dev :
-            Number of connected devices.
-        ID_list :
-            ID of the connected devices.
-        """
-        open_dev = Lcoslib.Open_Dev
-        open_dev.argtypes = [c_uint8 * bID_size, c_int32]
-        open_dev.restype = c_int
-        array = c_uint8 * bID_size
-        ID_list = array(0)
-        conn_dev = open_dev(ID_list, bID_size)
-
-        return conn_dev, ID_list
-
-    @staticmethod
-    def _Close_Device(bID_list, bID_size=1):
-        r"""
-        Interrupts the communication with the target devices.
-        """
-        close_dev = Lcoslib.Close_Dev
-        close_dev.argtypes = [c_uint8 * bID_size, c_int32]
-        close_dev.restype = c_int
-
-        v = close_dev(bID_list, bID_size)
-
-        if v != 1:
-            raise RuntimeError("Failed to close Hamamatsu device.")
+        return self._driver.read_display(self.shape)
 
     def close(self) -> None:
         """
         Closes the connection to the SLM device.
         """
-        bID_list = (c_uint8 * len([self.board_id]))(*[self.board_id])
-        self._Close_Device(bID_list=bID_list, bID_size=1)
-
-    @staticmethod
-    def _Check_HeadSerial(board_id):
-        r"""
-        Reads the LCOS-SLM head serial number with the desired ID.
-        """
-        check_serial = Lcoslib.Check_HeadSerial
-        check_serial.argtypes = [c_uint8, c_char * 11, c_int32]
-        hs = c_char * 11
-        head_serial = hs(0)
-        v = check_serial(board_id, head_serial, 11)
-
-        if v != 1:
-            raise RuntimeError("Failed to read Hamamatsu serial number.")
-
-        return head_serial.value.decode("utf-8").strip("\x00")
-
-    def _Change_DispSlot(self, slot_number):
-        r"""
-        Changes the displayed pattern to the one in the specified slot number, from the frame memory.
-        """
-        change_slot = Lcoslib.Change_DispSlot
-        change_slot.argtypes = [c_uint8, c_uint32]
-        v = change_slot(self.board_id, slot_number)
-
-        if v != 1:
-            raise RuntimeError("Failed to change the display slot for Hamamatsu SLM.")
+        driver = getattr(self, "_driver", None)
+        if driver is not None:
+            driver.close()
 
     def get_temperature(self):
         r"""
@@ -409,17 +171,7 @@ class Hamamatsu(SLM):
         (head_temperature, controller_temperature) : (float, float)
             The temperatures of the SLM's head and controller.
         """
-        check_temp = Lcoslib.Check_Temp
-        head_temperature = c_double(0)
-        controller_temperature = c_double(0)
-        check_temp.argtypes = [c_uint8, POINTER(c_double), POINTER(c_double)]
-
-        v = check_temp(self.board_id, byref(head_temperature), byref(controller_temperature))
-
-        if v != 1:
-            raise RuntimeError(f"Could not check Hamamatsu temperature (error={v}).")
-
-        return (head_temperature.value, controller_temperature.value)
+        return self._driver.temperature()
 
     def get_led_status(self):
         r"""
@@ -430,13 +182,4 @@ class Hamamatsu(SLM):
         led_status : list of int
             List of 10 integers representing the LED status.
         """
-        check_led = Lcoslib.Check_LED
-        ls = c_uint32 * 10
-        led_status = ls(0)
-        check_led.argtypes = [c_uint8, c_uint32 * 10]
-        v = check_led(self.board_id, led_status)
-
-        if v != 1:
-            raise RuntimeError(f"Could not check Hamamatsu LED status (error={v}).")
-
-        return list(led_status)
+        return self._driver.led_status()
