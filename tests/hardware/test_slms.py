@@ -152,6 +152,27 @@ class TestSLM:
 
         s.close()
 
+    def test_set_phase_sw_matches_set_phase(self, subtests):
+        """The extracted software half fills the same state as ``set_phase``."""
+        slm = SimulatedSLM((48, 32), bitdepth=8, gpu=False)
+        slm.source["phase"] = np.full(slm.shape, 0.5)
+        float_phase = np.random.default_rng(0).random(slm.shape) * 10
+        integers = np.random.default_rng(1).integers(0, 256, slm.shape, dtype=np.uint8)
+        calls = []
+        slm._set_phase_hw = lambda *args, **kwargs: calls.append(args)
+
+        for name, phase in (("float", float_phase), ("uint8", integers)):
+            with subtests.test(name):
+                expected = slm.set_phase(phase).copy()
+                (state, count) = (slm.phase.copy(), len(calls))
+
+                returned = slm._set_phase_sw(phase)
+
+                assert len(calls) == count
+                assert np.array_equal(returned, expected)
+                assert np.array_equal(slm.display, expected)
+                assert np.array_equal(slm.phase, state)
+
     def test_set_phase(self, slm, subtests, benchmark):
         """set_phase checks and wraps phase, or displays integer data directly."""
         with subtests.test("benchmark"):

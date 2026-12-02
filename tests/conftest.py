@@ -140,10 +140,13 @@ def driver_classes(base):
     """
     package = base.__module__.rsplit(".", 1)[0]
     directory = Path(__file__).resolve().parents[1].joinpath(*package.split("."))
-    for path in sorted(directory.glob("*.py")):
-        # Drivers guard their optional vendor SDK; private shims may not, and are not drivers.
-        if not path.stem.startswith("_"):
-            importlib.import_module(f"{package}.{path.stem}")
+    # Drivers are modules or packages; both guard their optional vendor SDK.
+    # Private shims may not, and are not drivers.
+    names = [path.stem for path in directory.glob("*.py")]
+    names += [path.parent.name for path in directory.glob("*/__init__.py")]
+    for name in sorted(names):
+        if not name.startswith("_"):
+            importlib.import_module(f"{package}.{name}")
 
     def descendants(cls):
         for subclass in cls.__subclasses__():
