@@ -88,6 +88,14 @@ class Camera(_Common, ABC):
         "last_image",
     ]
 
+    exposure_bounds_s: tuple[float, float] | None
+    averaging: int | None
+    hdr: tuple[int, int] | None
+    color_channel: int | None
+    capture_attempts: int
+    transform: "analysis.OrientationTransform"
+    last_image: np.ndarray | None
+
     @abstractmethod
     def __init__(
         self,
@@ -1858,8 +1866,11 @@ class Camera(_Common, ABC):
                 base_correction = slm.xp.zeros_like(base_phase)
 
             def slm_set_z(z_val):
-                slm.source["phase"] = base_correction + as_backend(
-                    zernike(slm, index=4, weight=z_val, use_mask=False), slm.xp
+                slm.update_source(
+                    {
+                        "phase": base_correction
+                        + as_backend(zernike(slm, index=4, weight=z_val, use_mask=False), slm.xp)
+                    }
                 )
                 slm.set_phase(base_phase, settle=True)
 

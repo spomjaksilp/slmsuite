@@ -5,7 +5,7 @@ Datastructures, methods, and calibrations for an SLM monitored by a camera.
 import copy
 import os
 import warnings
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -23,6 +23,10 @@ from slmsuite.hardware.cameraslms._wavefront import _WavefrontCalibration
 from slmsuite.hardware.slms.simulated import SimulatedSLM
 from slmsuite.holography.analysis.files import generate_path, latest_path, load_h5, save_h5
 from slmsuite.misc.xp import as_numpy
+
+if TYPE_CHECKING:
+    from slmsuite.hardware.cameras.camera import Camera
+    from slmsuite.hardware.slms.slm import SLM
 
 
 class CameraSLM(_Loggable):
@@ -50,6 +54,12 @@ class CameraSLM(_Loggable):
 
     _pickle: ClassVar[list] = ["name", "cam", "slm", "mag"]
     _pickle_data: ClassVar[list] = []
+
+    name: str
+    cam: "Camera"
+    slm: "SLM"
+    mag: float | None
+    calibrations: dict
 
     def __init__(self, cam=None, slm=None, mag=1):
         """
@@ -109,6 +119,59 @@ class CameraSLM(_Loggable):
         # Initialize logger.
         _Loggable.__init__(self)
         self.log_state()
+
+    def update_calibration(self, key: str, data: dict) -> dict:
+        """
+        Merge entries into ``calibrations[key]``, replacing existing keys.
+
+        For example, to add processed results to a measured calibration::
+
+            fs.update_calibration("settle", {"settle_time": 0.12, "relax_time": 0.03})
+
+        Parameters
+        ----------
+        key : str
+            Calibration key, e.g. ``"settle"`` or ``"wavefront_zernike"``.
+        data : dict
+            Key-value pairs to merge into the existing entry.
+
+        Returns
+        -------
+        dict
+            The updated ``calibrations[key]``.
+
+        Raises
+        ------
+        KeyError
+            If ``key`` is not in :attr:`calibrations`.
+        """
+        self.calibrations[key] = {**self.calibrations[key], **data}
+        return self.calibrations[key]
+
+    def reset_calibration(self, *keys: str) -> dict:
+        """
+        Remove calibrations from :attr:`calibrations`.
+
+        For example, to clear stored calibrations before measuring again::
+
+            fs.reset_calibration("wavefront_superpixel", "wavefront_zernike")
+
+        Parameters
+        ----------
+        *keys : str
+            Calibration keys to remove. Unknown keys are ignored. If no key is given,
+            :attr:`calibrations` is cleared entirely.
+
+        Returns
+        -------
+        dict
+            The updated :attr:`calibrations`.
+        """
+        if not keys:
+            self.calibrations = {}
+        else:
+            self.calibrations = {k: v for k, v in self.calibrations.items() if k not in keys}
+        return self.calibrations
 
     def plot(
         self,
@@ -276,6 +339,8 @@ class FourierSLM(
     ]
     _pickle_data: ClassVar[list] = ["calibrations"]
 
+    _wavefront_calibration_window_multiplier: int
+
     def __init__(self, *args, **kwargs):
         r"""See :meth:`CameraSLM.__init__`."""
         super().__init__(*args, **kwargs)
@@ -385,7 +450,7 @@ class FourierSLM(
         # The simulated sensor *is* the hardware's delivered image, so its raw pixels are
         # the hardware's "ij" pixels. Restate the Fourier calibration in that frame,
         # which is what makes kxyslm_to_ijcam() agree between the two.
-        fs_sim.calibrations["fourier"].update(self.fourier_affine.to_dict())
+        fs_sim.update_calibration("fourier", self.fourier_affine.to_dict())
 
         # Radiometry: put the simulated camera on the hardware's count scale. This must
         # happen last, as it depends on the exposure, the WOI, and the displayed phase.
@@ -705,8 +770,7 @@ class FourierSLM(
                 )
             b = b - np.array([[woi[0]], [woi[2]]], dtype=float)
 
-        self.calibrations["fourier"]["M"] = M
-        self.calibrations["fourier"]["b"] = b
+        self.update_calibration("fourier", {"M": M, "b": b})
         self.cam.set_affine(M, b)
 
     ### Automatic Calibration ###
@@ -915,6 +979,25 @@ class FourierSLM(
 
     def _get_calibration_metadata(self):
         return self.pickle(attributes=False, metadata=True)  # Pickle without heavy data.
+
+    def _finalize_calibration(self, key: str, data: dict) -> dict:
+        """
+        Store ``data`` as ``calibrations[key]`` with the calibration metadata merged in.
+
+        Parameters
+        ----------
+        key : str
+            Calibration key, e.g. ``"fourier"`` or ``"pixel"``.
+        data : dict
+            Calibration data to store.
+
+        Returns
+        -------
+        dict
+            The stored ``calibrations[key]``.
+        """
+        self.calibrations[key] = {**data, **self._get_calibration_metadata()}
+        return self.calibrations[key]
 
     def _get_calibration_frame(self, key):
         """

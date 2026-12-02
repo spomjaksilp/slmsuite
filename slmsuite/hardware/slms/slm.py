@@ -15,6 +15,7 @@ import inspect
 import warnings
 import weakref
 from abc import ABC, abstractmethod
+from types import ModuleType
 from typing import ClassVar
 
 import matplotlib.pyplot as plt
@@ -157,6 +158,19 @@ class SLM(_Common, ABC):
         "display",
     ]
     _gamma_sign = -1  # Increasing grayscale decreases phase delay; +1 for the reverse.
+
+    wav_um: float
+    wav_design_um: float
+    settle_time_s: float
+    xp: ModuleType
+    aperture: "toolbox.Aperture"
+    source: "_Source"
+    phase: np.ndarray
+    display: np.ndarray
+    gamma: np.ndarray | None
+    lut: np.ndarray | None
+    phase_correct: bool
+    settle: bool
 
     @abstractmethod
     def __init__(
@@ -1483,6 +1497,55 @@ class SLM(_Common, ABC):
         self.source["amplitude_sim" if sim else "amplitude"] = np.abs(source)
         self.source["phase_sim" if sim else "phase"] = np.angle(source) + as_numpy(phase_offset)
 
+        return self.source
+
+    def update_source(self, data: dict) -> dict:
+        """
+        Merge entries into :attr:`source`, replacing existing keys.
+
+        Callers outside the SLM should use this instead of writing into :attr:`source`
+        directly. For a remote SLM proxy, ``slm.source["phase"] = phase`` only changes
+        a local copy, while a method call runs on the SLM itself::
+
+            slm.update_source({"amplitude": amplitude, "phase": phase})
+
+        Parameters
+        ----------
+        data : dict
+            Key-value pairs to merge into :attr:`source`. Arrays are moved to
+            :attr:`xp`, as for any write into :attr:`source`.
+
+        Returns
+        -------
+        dict
+            The updated :attr:`source`.
+        """
+        self.source.update(data)
+        return self.source
+
+    def reset_source(self, *keys: str) -> dict:
+        """
+        Remove entries from :attr:`source`.
+
+        For example, to clear a wavefront calibration before measuring again::
+
+            slm.reset_source("amplitude", "phase", "r2")
+
+        Parameters
+        ----------
+        *keys : str
+            Keys to remove. Unknown keys are ignored. If no key is given,
+            :attr:`source` is cleared entirely.
+
+        Returns
+        -------
+        dict
+            The updated :attr:`source`.
+        """
+        if not keys:
+            self.source.clear()
+        for key in keys:
+            self.source.pop(key, None)
         return self.source
 
     def _center_pix_to_norm(self, center_pix):
