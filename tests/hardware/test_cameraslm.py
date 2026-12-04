@@ -100,6 +100,25 @@ def _ground_truth_error(fs):
     return (error, max(2.0, np.max(spot_size_ij(fs))))
 
 
+class _RemoteLikeSLM:
+    """
+    An SLM as a remote proxy such as ``heros.RemoteHERO`` presents it. Attributes and
+    methods pass through to ``slm``, but :attr:`xp` is an opaque object, because a
+    remote proxy cannot transfer a module.
+    """
+
+    xp = object()
+
+    def __init__(self, slm):
+        object.__setattr__(self, "_slm", slm)
+
+    def __getattr__(self, name):
+        return getattr(self._slm, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._slm, name, value)
+
+
 @pytest.fixture(scope="module")
 def calibration_plot_level(request):
     """
@@ -515,6 +534,30 @@ class TestFourierSLM:
         with subtests.test("raises without a calibration"):
             with pytest.raises(ValueError, match="Cannot simulate"):
                 FourierSLM(fourierslm_calibrated.cam, fourierslm_calibrated.slm).simulate()
+
+    def test_simulate_remote_slm_on_host(self, fourierslm_calibrated):
+        """A remote SLM proxy, whose xp is opaque, simulates with numpy."""
+        fourierslm_calibrated.slm = _RemoteLikeSLM(fourierslm_calibrated.slm)
+
+        fs_sim = fourierslm_calibrated.simulate()
+
+        assert fs_sim.slm.xp is np
+
+    def test_wavefront_calibrate_superpixel_movie_remote_slm(self, fourierslm_calibrated):
+        """The superpixel test movie (plot=3) plots the phase of a remote SLM proxy."""
+        fs = fourierslm_calibrated
+        fs.slm = _RemoteLikeSLM(fs.slm)
+
+        frames = fs.wavefront_calibrate_superpixel(
+            calibration_points=[150, 150],
+            superpixel_size=fs.slm.shape[0] // 6,
+            test_index=0,
+            phase_steps=2,
+            plot=3,
+        )
+        plt.close("all")
+
+        assert len(frames) > 0
 
     def test_name_calibration(self, fourierslm, subtests):
         """Test FourierSLM.name_calibration."""

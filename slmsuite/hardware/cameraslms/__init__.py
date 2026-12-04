@@ -22,7 +22,7 @@ from slmsuite.hardware.cameraslms._settle import _SettleCalibration
 from slmsuite.hardware.cameraslms._wavefront import _WavefrontCalibration
 from slmsuite.hardware.slms.simulated import SimulatedSLM
 from slmsuite.holography.analysis.files import generate_path, latest_path, load_h5, save_h5
-from slmsuite.misc.xp import as_numpy
+from slmsuite.misc.xp import as_numpy, is_gpu_array
 
 if TYPE_CHECKING:
     from slmsuite.hardware.cameras.camera import Camera
@@ -482,7 +482,8 @@ class FourierSLM(
         if source is not None:
             source_sim.update(source)
 
-        gpu = (self.slm.xp is not np) if gpu is None else gpu
+        # Check the array, not slm.xp: a remote SLM proxy cannot transfer a module.
+        gpu = is_gpu_array(self.slm.phase) if gpu is None else gpu
         slm_sim = SimulatedSLM(
             np.flip(self.slm.shape),
             source=source_sim,
