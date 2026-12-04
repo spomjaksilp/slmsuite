@@ -2,6 +2,8 @@
 Unit tests for HerosSLM, run against a fake remote HERO that emulates the heros wire.
 """
 
+import types
+
 import numpy as np
 import pytest
 
@@ -273,3 +275,241 @@ def test_init_rejects_non_callable_set_phase_hw(backing):
 
     with pytest.raises(AttributeError, match=r"heros\.inspect\.force_remote"):
         HerosSLM(_NotCallable(backing), gpu=False)
+
+
+BUFFER_SLOTS = (0, 1)
+
+
+class _FakeHamamatsuHERO(_FakeSLMHERO):
+    """
+    A fake remote Hamamatsu: a ``_FakeSLMHERO`` with a frame memory.
+
+    Slots 0 and 1 are the buffer slots that ``_set_phase_hw`` rotates through. ``preload``
+    refuses buffer slots and the displayed slot, as the real driver does.
+    """
+
+    temperature = (np.float64(31.5), np.float64(29.0))
+    led_status = np.uint16(1)
+    io_status = np.uint16(5)
+
+    def __init__(self, backing, name="device_slm_test"):
+        super().__init__(backing, name=name)
+        self.memory = {slot: np.zeros(backing.shape, backing.dtype) for slot in range(8)}
+        self.displayed = 0
+        self.next_buffer = 0
+
+    def __getattr__(self, name):
+        if name in ("memory", "displayed", "next_buffer"):
+            raise AttributeError(name)
+        return super().__getattr__(name)
+
+    def _set_phase_hw(self, display, slot_number=None):
+        super()._set_phase_hw(display, slot_number=slot_number)
+        if slot_number is None:
+            slot_number = BUFFER_SLOTS[self.next_buffer]
+            self.next_buffer = 1 - self.next_buffer
+        self.memory[slot_number] = np.array(display)
+        self.displayed = slot_number
+
+    def _check_slot(self, slot_number):
+        if slot_number not in self.memory:
+            raise ValueError(f"Invalid slot {slot_number}: outside the frame memory.")
+
+    def preload(self, frame, slot_number):
+        self.log.append(("call", "preload", {"slot_number": slot_number}))
+        self._check_slot(slot_number)
+        if slot_number in BUFFER_SLOTS:
+            raise ValueError(f"Invalid slot {slot_number}: it is a buffer slot.")
+        if slot_number == self.displayed:
+            raise ValueError(f"Invalid slot {slot_number}: it is the displayed slot.")
+        self.memory[slot_number] = np.array(frame)
+
+    def set_slot_number(self, slot_number=0):
+        self.log.append(("call", "set_slot_number", {"slot_number": slot_number}))
+        self._check_slot(slot_number)
+        self.displayed = slot_number
+        self.backing.set_phase(self.memory[slot_number])
+
+    def get_display(self):
+        self.log.append(("call", "get_display", {}))
+        return _wire(self.memory[self.displayed])
+
+    def get_temperature(self):
+        return list(self.temperature)
+
+    def get_led_status(self):
+        return self.led_status
+
+    def get_io_status(self):
+        return self.io_status
+
+
+@pytest.fixture
+def hama_backing():
+    return SimulatedSLM(
+        RESOLUTION,
+        pitch_um=PITCH_UM,
+        bitdepth=8,
+        wav_um=WAV_UM,
+        settle_time_s=0,
+        gpu=False,
+    )
+
+
+@pytest.fixture
+def hama(hama_backing):
+    return _FakeHamamatsuHERO(hama_backing)
+
+
+@pytest.fixture
+def hslm(hama):
+    slm = HerosSLM(hama, gpu=False)
+    slm.source["phase"] = np.full(slm.shape, 0.7)
+    return slm
+
+
+def _random_phase(shape, seed=0):
+    return np.random.default_rng(seed).random(shape) * 2 * np.pi
+
+
+def test_preload_matches_set_phase_frame(hslm, hama):
+    phase = _random_phase(hslm.shape)
+
+    hslm.preload(phase, 2)
+    preloaded = hama.memory[2].copy()
+    hslm.set_phase(phase, slot_number=3)
+
+    assert np.array_equal(preloaded, hama.memory[3])
+
+
+def test_preload_leaves_local_state_unchanged(hslm):
+    hslm.set_phase(_random_phase(hslm.shape, seed=1))
+    (phase, display) = (hslm.phase, hslm.display)
+    (phase_copy, display_copy) = (phase.copy(), display.copy())
+
+    hslm.preload(_random_phase(hslm.shape), 2)
+
+    assert hslm.phase is phase
+    assert hslm.display is display
+    assert np.array_equal(phase, phase_copy)
+    assert np.array_equal(display, display_copy)
+
+
+def test_preload_integer_passthrough(hslm, hama):
+    frame = np.arange(hslm.shape[0] * hslm.shape[1], dtype=np.uint32).reshape(hslm.shape)
+    frame = (frame % hslm.bitresolution).astype(hslm.dtype)
+
+    hslm.preload(frame, 2)
+
+    assert hama.memory[2].dtype == hslm.dtype
+    assert np.array_equal(hama.memory[2], frame)
+
+
+def test_preload_rejected_slot(hslm, hama):
+    hslm.set_phase(_random_phase(hslm.shape, seed=1))
+    (phase_copy, display_copy) = (hslm.phase.copy(), hslm.display.copy())
+    written = hama.memory[0].copy()
+
+    with pytest.raises(ValueError, match="buffer slot"):
+        hslm.preload(_random_phase(hslm.shape), 0)
+
+    assert np.array_equal(hslm.phase, phase_copy)
+    assert np.array_equal(hslm.display, display_copy)
+    assert np.array_equal(hama.memory[0], written)
+
+
+def test_preload_restores_state_on_local_error(hslm, hama):
+    hslm.set_phase(_random_phase(hslm.shape, seed=1))
+    (phase, display) = (hslm.phase, hslm.display)
+    (phase_copy, display_copy) = (phase.copy(), display.copy())
+
+    with pytest.raises(TypeError):
+        hslm.preload(np.zeros(hslm.shape, dtype=np.int64), 2)
+
+    assert hslm.phase is phase
+    assert hslm.display is display
+    assert np.array_equal(phase, phase_copy)
+    assert np.array_equal(display, display_copy)
+    assert hama.calls("preload") == []
+
+
+def test_set_slot_number_updates_local_state(hslm, hama, hama_backing):
+    hslm.preload(_random_phase(hslm.shape), 2)
+    expected = hama.memory[2].copy()
+
+    hslm.set_slot_number(2)
+
+    table = hslm._gray2phase(np.arange(hslm.bitresolution))
+    assert np.array_equal(hslm.display, expected)
+    assert np.array_equal(hslm.display, hama_backing.display)
+    assert np.array_equal(hslm.phase, table[expected])
+    assert hslm.display.flags.writeable
+    assert hslm.display.dtype == hslm.dtype
+    assert not np.shares_memory(hslm.display, hama_backing.display)
+
+
+def test_set_slot_number_reads_only_display(hslm, hama):
+    hama.log.clear()
+
+    hslm.set_slot_number(1)
+
+    assert hama.calls("set_slot_number") == [{"slot_number": 1}]
+    assert hama.calls("get_display") == []
+    assert set(hama.reads()) <= ALLOWED_READS | {"display"}
+
+
+def test_set_slot_number_renders_viewer(hslm):
+    frames = []
+    hslm.viewer = types.SimpleNamespace(render=frames.append)
+
+    hslm.set_slot_number(1)
+
+    assert len(frames) == 1
+
+
+def test_getters(hslm, hama, subtests):
+    hslm.set_phase(_random_phase(hslm.shape))
+
+    with subtests.test("get_display"):
+        display = hslm.get_display()
+
+        assert isinstance(display, np.ndarray)
+        assert display.flags.writeable
+        assert np.array_equal(display, hslm.display)
+
+    with subtests.test("get_temperature"):
+        temperature = hslm.get_temperature()
+
+        assert isinstance(temperature, tuple)
+        assert temperature == (31.5, 29.0)
+        assert all(isinstance(t, float) for t in temperature)
+
+    with subtests.test("status"):
+        assert hslm.get_led_status() == 1
+        assert type(hslm.get_led_status()) is int
+        assert hslm.get_io_status() == 5
+        assert type(hslm.get_io_status()) is int
+
+
+@pytest.mark.parametrize("method", ["preload", "set_slot_number"])
+def test_out_of_range_slot(hslm, method):
+    args = (np.zeros(hslm.shape, dtype=hslm.dtype), 99) if method == "preload" else (99,)
+
+    with pytest.raises(ValueError, match="frame memory"):
+        getattr(hslm, method)(*args)
+
+
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [
+        ("preload", (np.zeros(RESOLUTION[::-1]), 2)),
+        ("set_slot_number", (2,)),
+        ("get_display", ()),
+        ("get_temperature", ()),
+        ("get_led_status", ()),
+        ("get_io_status", ()),
+    ],
+)
+def test_missing_passthrough(slm, method, args):
+    with pytest.raises(NotImplementedError, match=method):
+        getattr(slm, method)(*args)

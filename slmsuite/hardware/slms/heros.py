@@ -44,6 +44,20 @@ Corrections live on the local object, not on the remote. Set the vendor correcti
 is applied to every frame before it is sent. The remote's own ``source`` is never read or
 used.
 
+Hamamatsu calls
+---------------
+:meth:`~HerosSLM.preload`, :meth:`~HerosSLM.set_slot_number`,
+:meth:`~HerosSLM.get_display`, :meth:`~HerosSLM.get_temperature`,
+:meth:`~HerosSLM.get_led_status` and :meth:`~HerosSLM.get_io_status` are passed through to
+a remote that provides them, such as a Hamamatsu. Each is an explicit method, and calling
+one on a remote without it raises :class:`NotImplementedError`. This module does not import
+the Hamamatsu driver.
+
+:meth:`~HerosSLM.preload` computes the frame locally, so the local correction applies, and
+sends it to the remote. :meth:`~HerosSLM.set_slot_number` switches the remote and then copies
+the remote's ``display`` (one frame transfer) to the local :attr:`display`, from which
+:attr:`phase` follows. :meth:`~HerosSLM.get_display` reads the frame back from the hardware.
+
 Settling
 --------
 :meth:`~slmsuite.hardware.slms.slm.SLM.set_phase` waits for ``settle_time_s`` locally,
@@ -53,6 +67,8 @@ after the remote write has returned.
     ``heros`` is an optional dependency. It is only needed to construct a
     :class:`HerosSLM` from a HERO name. Passing a ``RemoteHERO`` object works without it.
 """
+
+import numpy as np
 
 from slmsuite._logging import make_logger
 from slmsuite.hardware.slms.slm import SLM
@@ -175,6 +191,8 @@ class HerosSLM(SLM):
             settle_time_s=read("settle_time_s", settle_time_s),
             gpu=gpu,
         )
+        # scratch phase and display buffers for preload, allocated on first use
+        self._scratch = None
 
     def close(self):
         """
@@ -195,3 +213,137 @@ class HerosSLM(SLM):
             Forwarded to the remote, e.g. ``slot_number`` for a Hamamatsu.
         """
         self.remote._set_phase_hw(as_numpy(display), **kwargs)
+
+    ### Hamamatsu pass-through
+
+    def _remote_method(self, name):
+        """
+        Returns the method ``name`` of the remote.
+
+        Raises
+        ------
+        NotImplementedError
+            If the remote does not provide the method.
+        """
+        try:
+            return getattr(self.remote, name)
+        except AttributeError as error:
+            raise NotImplementedError(
+                f"The remote SLM does not provide '{name}'. It needs a remote that "
+                "provides it, such as a Hamamatsu."
+            ) from error
+
+    def preload(self, phase, slot_number, phase_correct=None):
+        """
+        Writes a frame to a slot of the remote's frame memory without displaying it.
+
+        The frame is computed locally, exactly as :meth:`~slmsuite.hardware.slms.slm.SLM.set_phase`
+        computes it, including the local correction. Only the finished integer frame is sent
+        to the remote's ``preload``. The remote writes the frame to the slot. The remote keeps
+        showing the same slot, and its ``phase`` and ``display`` do not change. Neither do
+        the local :attr:`phase` and :attr:`display`.
+
+        Parameters
+        ----------
+        phase : numpy.ndarray OR cupy.ndarray OR None
+            Phase in radians, or integer data of :attr:`dtype` to write directly. See
+            :meth:`~slmsuite.hardware.slms.slm.SLM.set_phase`.
+        slot_number : int
+            The slot to write.
+        phase_correct : bool OR None
+            Whether to add the local wavefront correction. See
+            :meth:`~slmsuite.hardware.slms.slm.SLM.set_phase`.
+
+        Raises
+        ------
+        ValueError
+            From the remote, if the slot is outside the frame memory, a buffer slot or the
+            displayed slot. Nothing is written.
+        NotImplementedError
+            If the remote has no ``preload``.
+        """
+        method = self._remote_method("preload")
+        (phase_state, display_state) = (self.phase, self.display)
+        if self._scratch is None:
+            self._scratch = (self.xp.empty_like(phase_state), self.xp.empty_like(display_state))
+        (self.phase, self.display) = self._scratch
+        try:
+            frame = as_numpy(self._set_phase_sw(phase, phase_correct))
+        finally:
+            (self.phase, self.display) = (phase_state, display_state)
+        method(frame, slot_number)
+
+    def set_slot_number(self, slot_number=0):
+        """
+        Displays the frame stored in a slot of the remote's frame memory.
+
+        The remote switches its display to the slot and updates its own ``phase`` and
+        ``display``. Then :attr:`display` is copied from the remote's ``display``, which
+        transfers one frame, and :attr:`phase` is set to the phase that the frame
+        realizes. This is the quantized phase from ``_gray2phase``, which can differ by one
+        grayscale level from the phase that
+        :meth:`~slmsuite.hardware.slms.slm.SLM.set_phase` stores. The viewer is rendered if
+        there is one. If the remote could not read the slot back (a Hamamatsu on the ``"dll"``
+        backend logs a warning and keeps a stale frame), the local state is stale too.
+
+        Parameters
+        ----------
+        slot_number : int
+            The number of the frame memory slot. Defaults to 0.
+
+        Raises
+        ------
+        ValueError
+            From the remote, if the slot is outside the frame memory.
+        NotImplementedError
+            If the remote has no ``set_slot_number``.
+        """
+        self._remote_method("set_slot_number")(slot_number)
+        xp = self.xp
+        self.display = xp.array(self.remote.display, dtype=self.dtype)
+        table = self._gray2phase(xp.arange(self.bitresolution))
+        self.phase = table[self.display]
+        if self.viewer is not None:
+            self.viewer.render(self._viewer_frame)
+
+    def get_display(self):
+        """
+        Reads the displayed pattern back from the remote SLM. No state changes.
+
+        Returns
+        -------
+        numpy.ndarray
+            A writable copy of the integer frame, of shape :attr:`shape`.
+        """
+        return np.array(self._remote_method("get_display")())
+
+    def get_temperature(self):
+        """
+        Reads the temperature of the remote SLM head and controller.
+
+        Returns
+        -------
+        (float, float)
+            Head and controller temperature in degrees Celsius.
+        """
+        return tuple(float(t) for t in self._remote_method("get_temperature")())
+
+    def get_led_status(self):
+        """
+        Reads the raw LED status value of the remote controller.
+
+        Returns
+        -------
+        int
+        """
+        return int(self._remote_method("get_led_status")())
+
+    def get_io_status(self):
+        """
+        Reads the raw IO status value of the remote controller.
+
+        Returns
+        -------
+        int
+        """
+        return int(self._remote_method("get_io_status")())
