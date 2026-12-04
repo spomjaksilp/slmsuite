@@ -26,37 +26,46 @@ locally and sends it to the remote's ``_set_phase_hw``. This is the same contrac
 Deployment
 ----------
 The remote forwards ``_set_phase_hw`` only if the BOSS configuration marks it with
-``force_remote``. Add this line to the ``extra_decorators`` of the device JSON:
+``force_remote``. Append this entry to the existing ``extra_decorators`` list of the device JSON:
 
 .. code-block:: json
 
-    "extra_decorators": [["_set_phase_hw", "heros.inspect.force_remote"]]
+    ["_set_phase_hw", "heros.inspect.force_remote"]
 
 The geometry is read from class-level annotated attributes of the remote's slmsuite
 (``shape``, ``bitdepth``, ``pitch_um``, ``wav_um``, ``wav_design_um``, ``settle_time_s``,
 and ``name`` if the HERO has no ``_name``). A remote without annotations needs these
-passed to the constructor.
+passed to the constructor. :meth:`~HerosSLM.set_slot_number` also reads ``display``, see
+below.
 
 Corrections
 -----------
 Corrections live on the local object, not on the remote. Set the vendor correction with
-``load_vendor_phase_correction`` or assign ``slm.source["phase"]``. The local correction
-is applied to every frame before it is sent. The remote's own ``source`` is never read or
-used.
+``load_vendor_phase_correction``, assign ``slm.source["phase"] = ...``, or call
+``slm.update_source({...})`` where the slmsuite version has it. The local correction is
+applied to every frame before it is sent. The remote's own ``source`` is never read or
+used, so changing it, for instance with ``slm.remote.update_source``, has no effect on the
+frames that :class:`HerosSLM` sends.
 
 Hamamatsu calls
 ---------------
 :meth:`~HerosSLM.preload`, :meth:`~HerosSLM.set_slot_number`,
 :meth:`~HerosSLM.get_display`, :meth:`~HerosSLM.get_temperature`,
 :meth:`~HerosSLM.get_led_status` and :meth:`~HerosSLM.get_io_status` are passed through to
-a remote that provides them, such as a Hamamatsu. Each is an explicit method, and calling
-one on a remote without it raises :class:`NotImplementedError`. This module does not import
-the Hamamatsu driver.
+a remote that provides them. Each is an explicit method, and calling one on a remote
+without it raises :class:`NotImplementedError`. This module does not import the Hamamatsu
+driver.
+
+:meth:`~HerosSLM.set_slot_number` needs more than the method. The remote's
+``set_slot_number`` must refresh a ``display`` attribute that the remote exposes, so a
+Hamamatsu driver needs a ``set_slot_number`` that updates ``display`` and, for
+:meth:`~HerosSLM.preload`, a ``preload`` method.
 
 :meth:`~HerosSLM.preload` computes the frame locally, so the local correction applies, and
 sends it to the remote. :meth:`~HerosSLM.set_slot_number` switches the remote and then copies
-the remote's ``display`` (one frame transfer) to the local :attr:`display`, from which
-:attr:`phase` follows. :meth:`~HerosSLM.get_display` reads the frame back from the hardware.
+the remote's ``display`` (one frame transfer) to the local :attr:`~HerosSLM.display`, from
+which :attr:`~HerosSLM.phase` follows. If the remote's ``display`` is stale, the local one is
+too. :meth:`~HerosSLM.get_display` reads the frame back from the hardware.
 
 Settling
 --------
@@ -136,7 +145,7 @@ class HerosSLM(SLM):
         settle_time_s : float OR None
             Settle time in seconds. Defaults to the remote value.
         gpu : bool OR None
-            See :meth:`.SLM.__init__`.
+            See :meth:`~slmsuite.hardware.slms.slm.SLM.__init__`.
 
         Raises
         ------
@@ -208,7 +217,8 @@ class HerosSLM(SLM):
         Parameters
         ----------
         display : numpy.ndarray OR cupy.ndarray
-            Integer data to display on the SLM. See :meth:`.SLM._set_phase_hw`.
+            Integer data to display on the SLM. See
+            :meth:`~slmsuite.hardware.slms.slm.SLM._set_phase_hw`.
         **kwargs
             Forwarded to the remote, e.g. ``slot_number`` for a Hamamatsu.
         """
@@ -283,8 +293,10 @@ class HerosSLM(SLM):
         realizes. This is the quantized phase from ``_gray2phase``, which can differ by one
         grayscale level from the phase that
         :meth:`~slmsuite.hardware.slms.slm.SLM.set_phase` stores. The viewer is rendered if
-        there is one. If the remote could not read the slot back (a Hamamatsu on the ``"dll"``
-        backend logs a warning and keeps a stale frame), the local state is stale too.
+        there is one. If the remote's ``display`` is stale, the local state is stale too.
+
+        The remote must provide ``set_slot_number``, and that method must refresh an
+        exposed ``display`` attribute.
 
         Parameters
         ----------
@@ -296,11 +308,21 @@ class HerosSLM(SLM):
         ValueError
             From the remote, if the slot is outside the frame memory.
         NotImplementedError
-            If the remote has no ``set_slot_number``.
+            If the remote has no ``set_slot_number``, or if it has one but exposes no
+            readable ``display``. In the second case the slot has already been switched on
+            the remote, and the local state is unchanged.
         """
         self._remote_method("set_slot_number")(slot_number)
         xp = self.xp
-        self.display = xp.array(self.remote.display, dtype=self.dtype)
+        try:
+            remote_display = self.remote.display
+        except AttributeError as error:
+            raise NotImplementedError(
+                "The slot was switched on the remote, but its display could not be read. "
+                "The remote must expose a 'display' attribute that its set_slot_number "
+                "refreshes."
+            ) from error
+        self.display = xp.array(remote_display, dtype=self.dtype)
         table = self._gray2phase(xp.arange(self.bitresolution))
         self.phase = table[self.display]
         if self.viewer is not None:
@@ -314,6 +336,11 @@ class HerosSLM(SLM):
         -------
         numpy.ndarray
             A writable copy of the integer frame, of shape :attr:`shape`.
+
+        Raises
+        ------
+        NotImplementedError
+            If the remote has no ``get_display``.
         """
         return np.array(self._remote_method("get_display")())
 
@@ -325,6 +352,11 @@ class HerosSLM(SLM):
         -------
         (float, float)
             Head and controller temperature in degrees Celsius.
+
+        Raises
+        ------
+        NotImplementedError
+            If the remote has no ``get_temperature``.
         """
         return tuple(float(t) for t in self._remote_method("get_temperature")())
 
@@ -335,6 +367,12 @@ class HerosSLM(SLM):
         Returns
         -------
         int
+            The status bits as an integer.
+
+        Raises
+        ------
+        NotImplementedError
+            If the remote has no ``get_led_status``.
         """
         return int(self._remote_method("get_led_status")())
 
@@ -345,5 +383,11 @@ class HerosSLM(SLM):
         Returns
         -------
         int
+            The status bits as an integer.
+
+        Raises
+        ------
+        NotImplementedError
+            If the remote has no ``get_io_status``.
         """
         return int(self._remote_method("get_io_status")())

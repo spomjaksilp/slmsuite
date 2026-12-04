@@ -22,7 +22,8 @@ PITCH_UM = (8, 9.5)
 WAV_UM = 0.78
 WAV_DESIGN_UM = 1.064
 
-# Class-level annotated attributes that fork main's SLM exposes through heros.
+# Class-level annotated attributes that an annotated SLM exposes through heros. The fake
+# serves ``display`` separately, from the backing SLM.
 EXPOSED = (
     "name",
     "shape",
@@ -31,21 +32,13 @@ EXPOSED = (
     "wav_um",
     "wav_design_um",
     "settle_time_s",
-    "display",
 )
 
 # Everything HerosSLM may read from the remote. Anything else, such as grid, aperture, xp,
 # source, phase or _get_source_*, fails the access-log assertions.
-ALLOWED_READS = {
-    "shape",
-    "bitdepth",
-    "pitch_um",
-    "wav_um",
-    "wav_design_um",
-    "settle_time_s",
-    "name",
-    "_name",
-}
+ALLOWED_READS = set(EXPOSED) | {"_name"}
+
+BUFFER_SLOTS = (0, 1)
 
 
 def _wire(value):
@@ -57,6 +50,10 @@ def _wire(value):
     if isinstance(value, tuple):
         return [_wire(v) for v in value]
     return value
+
+
+def _random_phase(shape, seed=0):
+    return np.random.default_rng(seed).random(shape) * 2 * np.pi
 
 
 class _FakeSLMHERO:
@@ -121,6 +118,18 @@ def backing():
         bitdepth=12,
         wav_um=WAV_UM,
         wav_design_um=WAV_DESIGN_UM,
+        settle_time_s=0,
+        gpu=False,
+    )
+
+
+@pytest.fixture
+def hama_backing():
+    return SimulatedSLM(
+        RESOLUTION,
+        pitch_um=PITCH_UM,
+        bitdepth=8,
+        wav_um=WAV_UM,
         settle_time_s=0,
         gpu=False,
     )
@@ -226,11 +235,11 @@ def test_init_from_name(fake, monkeypatch, subtests):
 
 def test_set_phase_sends_local_display(slm, fake, backing):
     slm.source["phase"] = np.full(slm.shape, 0.7)
-    phase = np.random.default_rng(0).random(slm.shape) * 2 * np.pi
+    phase = _random_phase(slm.shape)
 
     slm.set_phase(phase)
 
-    (sent, _) = fake.frames[-1]
+    sent, _ = fake.frames[-1]
     assert fake.sent_types[-1] is np.ndarray
     assert sent.dtype == slm.dtype
     assert np.array_equal(sent, slm.display)
@@ -280,9 +289,6 @@ def test_init_rejects_non_callable_set_phase_hw(backing):
 
     with pytest.raises(AttributeError, match=r"heros\.inspect\.force_remote"):
         HerosSLM(_NotCallable(backing), gpu=False)
-
-
-BUFFER_SLOTS = (0, 1)
 
 
 class _FakeHamamatsuHERO(_FakeSLMHERO):
@@ -350,18 +356,6 @@ class _FakeHamamatsuHERO(_FakeSLMHERO):
 
 
 @pytest.fixture
-def hama_backing():
-    return SimulatedSLM(
-        RESOLUTION,
-        pitch_um=PITCH_UM,
-        bitdepth=8,
-        wav_um=WAV_UM,
-        settle_time_s=0,
-        gpu=False,
-    )
-
-
-@pytest.fixture
 def hama(hama_backing):
     return _FakeHamamatsuHERO(hama_backing)
 
@@ -371,10 +365,6 @@ def hslm(hama):
     slm = HerosSLM(hama, gpu=False)
     slm.source["phase"] = np.full(slm.shape, 0.7)
     return slm
-
-
-def _random_phase(shape, seed=0):
-    return np.random.default_rng(seed).random(shape) * 2 * np.pi
 
 
 def test_preload_matches_set_phase_frame(hslm, hama):
@@ -461,6 +451,22 @@ def test_set_slot_number_reads_only_display(hslm, hama):
     assert hama.calls("set_slot_number") == [{"slot_number": 1}]
     assert hama.calls("get_display") == []
     assert set(hama.reads()) <= ALLOWED_READS | {"display"}
+
+
+def test_set_slot_number_without_remote_display(hama_backing):
+    class _NoDisplay(_FakeHamamatsuHERO):
+        def __getattr__(self, name):
+            if name == "display":
+                raise AttributeError(name)
+            return super().__getattr__(name)
+
+    remote = _NoDisplay(hama_backing)
+    hslm = HerosSLM(remote, gpu=False)
+
+    with pytest.raises(NotImplementedError, match=r"slot was switched.*display"):
+        hslm.set_slot_number(1)
+
+    assert remote.displayed == 1
 
 
 def test_set_slot_number_renders_viewer(hslm):
