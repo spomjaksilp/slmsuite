@@ -4,12 +4,17 @@ Unit tests for HerosSLM, run against a fake remote HERO that emulates the heros 
 
 import types
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 
+from slmsuite.hardware.cameras.simulated import SimulatedCamera
+from slmsuite.hardware.cameraslms import FourierSLM
 from slmsuite.hardware.slms import heros as heros_module
 from slmsuite.hardware.slms.heros import HerosSLM
 from slmsuite.hardware.slms.simulated import SimulatedSLM
+from slmsuite.holography.algorithms import CompressedSpotHologram
+from slmsuite.holography.toolbox.phase import zernike_sum
 
 # Distinct values per axis, so a swapped axis or a defaulted value cannot pass.
 RESOLUTION = (64, 48)
@@ -513,3 +518,92 @@ def test_out_of_range_slot(hslm, method):
 def test_missing_passthrough(slm, method, args):
     with pytest.raises(NotImplementedError, match=method):
         getattr(slm, method)(*args)
+
+
+@pytest.fixture
+def remote_system():
+    """
+    A FourierSLM whose SLM is a HerosSLM on a fake Hamamatsu.
+
+    The camera observes the backing SLM that the fake remote writes into, so camera images
+    reflect the frames that HerosSLM sent.
+    """
+    backing = SimulatedSLM(
+        (960, 540), pitch_um=(8, 8), bitdepth=8, wav_um=0.78, settle_time_s=0, gpu=False
+    )
+    cam = SimulatedCamera(backing, (512, 512), pitch_um=(5.5, 5.5), bitdepth=8)
+    cam.set_exposure(0.1)
+    remote = _FakeHamamatsuHERO(backing)
+    fs = FourierSLM(cam, HerosSLM(remote, gpu=False), mag=1.0)
+    yield fs, remote, backing
+    plt.close("all")
+
+
+def test_fourierslm_end_to_end(remote_system, subtests):
+    """FourierSLM, CompressedSpotHologram and superpixel calibration run on local state."""
+    fs, remote, backing = remote_system
+    sp_size = fs.slm.shape[0] // 6
+    np.random.seed(0)
+    # the planted aberration is on the backing SLM, which the camera sees
+    backing.set_source_analytic(
+        phase_offset=zernike_sum(
+            backing,
+            indices=(3, 4, 5, 7, 8),
+            weights=(1, -2, 3, 1, 1),
+            aperture=None,
+            use_mask=False,
+        ),
+        sim=True,
+    )
+
+    with subtests.test("fourier calibration succeeds"):
+        fs.fourier_calibrate(array_pitch=30, array_shape=10)
+        assert fs.calibrations["fourier"] is not None
+
+    axis = (np.arange(10) - 4.5) * 30 + 256
+    spot_vectors = np.vstack([g.ravel() for g in np.meshgrid(axis, axis)])
+
+    with subtests.test("compressed hologram builds from camera ij vectors"):
+        hologram = CompressedSpotHologram(spot_vectors, basis="ij", cameraslm=fs)
+        assert hologram.spot_kxy.shape[1] == 100
+
+    with subtests.test("WGS-Kim with computational feedback sends the local display"):
+        hologram = CompressedSpotHologram(spot_vectors, basis="ij", cameraslm=fs)
+        hologram.optimize(method="WGS-Kim", maxiter=5, feedback="computational_spot")
+        fs.slm.set_phase(hologram)
+        sent, _ = remote.frames[-1]
+        assert np.array_equal(sent, fs.slm.display)
+        assert np.array_equal(sent, backing.display)
+
+    with subtests.test("superpixel test_index plot=3 returns frames"):
+        result = fs.wavefront_calibrate_superpixel(
+            calibration_points=[150, 150],
+            superpixel_size=sp_size,
+            test_index=0,
+            phase_steps=2,
+            plot=3,
+        )
+        assert len(result) > 0
+        # movie frames are rendered figures (height, width, rgb), not camera images
+        assert all(np.shape(frame)[2:] == (3,) for frame in result)
+
+    with subtests.test("full superpixel calibration lands in the local source"):
+        fs.slm.source["phase"] = None
+        fs.wavefront_calibrate_superpixel(
+            calibration_points=[150, 150], superpixel_size=sp_size, phase_steps=2, plot=-1
+        )
+        fs.wavefront_calibration_superpixel_process(smooth=False)
+        probe = np.full(fs.slm.shape, 1.0)
+        fs.slm.set_phase(probe)
+        sent, _ = remote.frames[-1]
+        assert fs.slm.source["phase"] is not None
+        assert np.array_equal(sent, fs.slm.display)
+        correction = fs.slm.source["phase"]
+        fs.slm.source["phase"] = None
+        fs.slm.set_phase(probe)
+        uncorrected, _ = remote.frames[-1]
+        fs.slm.source["phase"] = correction
+        assert not np.array_equal(sent, uncorrected)
+
+    with subtests.test("remote reads stay within the allowed set"):
+        assert set(remote.reads()) <= ALLOWED_READS
