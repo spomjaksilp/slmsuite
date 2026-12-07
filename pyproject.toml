@@ -50,6 +50,7 @@ slms = [
     "hidapi",
     "pyyaml",
     "PyD3XX",
+    "pyusb",
 ]
 cameras = [
     "pylablib",
