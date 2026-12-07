@@ -41,11 +41,10 @@ below.
 Corrections
 -----------
 Corrections live on the local object, not on the remote. Set the vendor correction with
-``load_vendor_phase_correction``, assign ``slm.source["phase"] = ...``, or call
-``slm.update_source({...})`` where the slmsuite version has it. The local correction is
-applied to every frame before it is sent. The remote's own ``source`` is never read or
-used, so changing it, for instance with ``slm.remote.update_source``, has no effect on the
-frames that :class:`HerosSLM` sends.
+``load_vendor_phase_correction`` or assign ``slm.source["phase"] = ...``. The local
+correction is applied to every frame before it is sent. The remote's own ``source`` is
+never read or used, so changing it on the remote has no effect on the frames that
+:class:`HerosSLM` sends.
 
 Hamamatsu calls
 ---------------
